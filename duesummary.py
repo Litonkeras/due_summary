@@ -2,11 +2,17 @@ import io
 import json
 import os
 import re
+from html.parser import HTMLParser
 import numpy as np
 import pandas as pd
 import pdfplumber
 import streamlit as st
 from openpyxl.styles import Alignment, Font, PatternFill
+
+try:
+    from bs4 import BeautifulSoup
+except Exception:
+    BeautifulSoup = None
 
 try:
     from google import genai
@@ -54,7 +60,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS + HTML/CSV fallback), JSON ও Image আপলোড সাপোর্ট, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
+    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS + HTML-as-Excel/CSV fallback), JSON ও Image আপলোড সাপোর্ট, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
     unsafe_allow_html=True,
 )
 
@@ -106,6 +112,108 @@ ALL_UPLOAD_TYPES = [
     "jpeg",
     "webp",
 ]
+
+
+class _SimpleTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables = []
+        self._cur_table = None
+        self._cur_row = None
+        self._cur_cell = None
+        self._in_cell = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "table":
+            self._cur_table = []
+        elif t == "tr" and self._cur_table is not None:
+            self._cur_row = []
+        elif t in ("td", "th") and self._cur_row is not None:
+            self._cur_cell = []
+            self._in_cell = True
+
+    def handle_data(self, data):
+        if self._in_cell and self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            txt = re.sub(r"\s+", " ", "".join(self._cur_cell or [])).strip()
+            self._cur_row.append(txt)
+            self._cur_cell = None
+            self._in_cell = False
+        elif t == "tr" and self._cur_row is not None and self._cur_table is not None:
+            if any(c != "" for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._cur_row = None
+        elif t == "table" and self._cur_table is not None:
+            if len(self._cur_table) >= 2:
+                self.tables.append(self._cur_table)
+            self._cur_table = None
+
+
+def _rows_to_df(rows):
+    if not rows or len(rows) < 2:
+        return None
+    max_len = max(len(r) for r in rows)
+    padded = [r + [""] * (max_len - len(r)) for r in rows]
+    headers = [h if h else f"Col_{i+1}" for i, h in enumerate(padded[0])]
+    # Duplicate header names unique করা
+    seen = {}
+    uniq_headers = []
+    for h in headers:
+        cnt = seen.get(h, 0) + 1
+        seen[h] = cnt
+        uniq_headers.append(h if cnt == 1 else f"{h}_{cnt}")
+    return pd.DataFrame(padded[1:], columns=uniq_headers)
+
+
+def _extract_html_tables(html_text: str):
+    # 1) pandas.read_html
+    try:
+        dfs = pd.read_html(io.StringIO(html_text))
+        valid = {f"Table_{i+1}": df for i, df in enumerate(dfs) if df is not None and not df.empty and df.shape[1] >= 2}
+        if valid:
+            return valid
+    except Exception:
+        pass
+
+    # 2) BeautifulSoup
+    if BeautifulSoup is not None:
+        try:
+            soup = BeautifulSoup(html_text, "html.parser")
+            out = {}
+            for idx, tbl in enumerate(soup.find_all("table"), start=1):
+                rows = []
+                for tr in tbl.find_all("tr"):
+                    cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)).strip() for c in tr.find_all(["th", "td"])]
+                    if any(cells):
+                        rows.append(cells)
+                df = _rows_to_df(rows)
+                if df is not None and not df.empty and df.shape[1] >= 2:
+                    out[f"Table_{idx}"] = df
+            if out:
+                return out
+        except Exception:
+            pass
+
+    # 3) Standard library HTMLParser
+    try:
+        parser = _SimpleTableParser()
+        parser.feed(html_text)
+        out = {}
+        for idx, rows in enumerate(parser.tables, start=1):
+            df = _rows_to_df(rows)
+            if df is not None and not df.empty and df.shape[1] >= 2:
+                out[f"Table_{idx}"] = df
+        if out:
+            return out
+    except Exception:
+        pass
+
+    return None
 
 
 def get_gemini_api_key() -> str:
@@ -505,7 +613,7 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
         elif is_ole:
             engine_candidates = ["xlrd", "calamine"]
         else:
-            engine_candidates = ["xlrd", "openpyxl"]
+            engine_candidates = []
 
         sheets = None
         last_err = None
@@ -516,17 +624,17 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
             except Exception as e:
                 last_err = e
 
+        is_html_like = False
         if sheets is None:
             decoded = _decode_text_fallback(raw_bytes)
             if decoded:
-                low_head = decoded[:1024].lstrip().lower()
-                if "<table" in low_head or "<html" in low_head or "<!doctype" in low_head:
-                    try:
-                        tables = pd.read_html(io.StringIO(decoded))
-                        if tables:
-                            sheets = {f"Table_{i+1}": t for i, t in enumerate(tables)}
-                    except Exception:
-                        sheets = None
+                low_head = decoded[:2048].lstrip().lower()
+                is_html_like = any(
+                    tok in low_head
+                    for tok in ("<table", "<html", "<!doctype", "<div", "<tbody", "<tr", "<thead")
+                )
+                if is_html_like:
+                    sheets = _extract_html_tables(decoded)
 
                 if sheets is None:
                     for sep in (None, "\t", ",", ";", "|"):
@@ -540,22 +648,23 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
 
         if sheets is None:
             diag["ai_error"] = (
-                f"Excel engine error: File is not a zip file "
-                f"(header={raw_bytes[:16]!r}, last_err={last_err})"
+                f"ফাইলটি Excel/HTML/CSV টেবিল হিসেবে পড়া যায়নি "
+                f"(header={raw_bytes[:20]!r}, last_err={last_err})"
             )
             empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
             return {"1. Component": "Grand Total"}, empty_df, uploaded_file.name, diag
 
         sheet_names = list(sheets.keys())
         chosen_sheet = st.sidebar.selectbox(
-            f"শিট বেছে নিন ({uploaded_file.name}):",
+            f"শিট/টেবিল বেছে নিন ({uploaded_file.name}):",
             sheet_names,
             key=f"sheet_{tag}_{uploaded_file.name}",
         )
         df = sheets[chosen_sheet]
         diag["preview_df"] = df
         gt, comp_df = _tabular_to_pomis3(df)
-        diag["engine"] = f"{name.split('.')[-1].upper()} ({chosen_sheet})"
+        prefix = "HTML-as-Excel" if is_html_like else name.split(".")[-1].upper()
+        diag["engine"] = f"{prefix} ({chosen_sheet})"
         diag["rows_detected"] = len(comp_df)
         return gt, comp_df, f"{uploaded_file.name} [{chosen_sheet}]", diag
 
