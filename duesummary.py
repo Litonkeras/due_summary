@@ -45,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">প্রোডাক্ট সার্চসহ বকেয়া সারসংক্ষেপ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
+    '<div class="sub-title">স্মার্ট প্রোডাক্ট সার্চ, বকেয়া সারসংক্ষেপ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -88,16 +88,29 @@ def is_summary_name(name: str) -> bool:
     return low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"} or "total" in low
 
 
+def normalize_comp_name(val: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", " ", str(val or "").lower()).strip()
+    return re.sub(r"\s+", " ", s)
+
+
 def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
     if df is None or df.empty or "1. Component" not in df.columns:
         return df
-    terms = [t.strip().lower() for t in (query or "").split(",") if t.strip()]
+    raw_q = (query or "").strip()
+    if not raw_q or raw_q.lower() in ("all", "সব", "সবগুলো", "(সব প্রোডাক্ট)"):
+        return df.reset_index(drop=True)
+
+    terms = [normalize_comp_name(t) for t in raw_q.split(",") if normalize_comp_name(t)]
     if not terms:
         return df.reset_index(drop=True)
-    comp_series = df["1. Component"].astype(str).str.lower()
+
+    norm_series = df["1. Component"].apply(normalize_comp_name)
+    raw_series = df["1. Component"].astype(str).str.lower()
     mask = pd.Series(False, index=df.index)
     for term in terms:
-        mask = mask | comp_series.str.contains(re.escape(term), na=False)
+        mask = mask | norm_series.str.contains(re.escape(term), na=False) | raw_series.str.contains(
+            re.escape(term), na=False
+        )
     return df[mask].reset_index(drop=True)
 
 
@@ -115,7 +128,10 @@ def extract_pomis3_data(uploaded_file):
             if mm:
                 report_month = mm.group(1).split("\n")[0].strip()
 
-            if ("02. statement on staff" in page_text.lower() or "03. statement on working area" in page_text.lower()) and comp_rows:
+            if (
+                "02. statement on staff" in page_text.lower()
+                or "03. statement on working area" in page_text.lower()
+            ) and comp_rows:
                 break
 
             words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
@@ -176,7 +192,7 @@ def extract_pomis3_data(uploaded_file):
                     continue
 
                 num_words = [w for w in line_sorted if NUM_TOKEN_RE.match(w["text"].strip())]
-                if len(num_words) < 8:
+                if len(num_words) < 6:
                     continue
 
                 first_num_x0 = num_words[0]["x0"]
@@ -190,10 +206,13 @@ def extract_pomis3_data(uploaded_file):
                 for col in NUM_COLS_2_TO_14:
                     rec[col] = 0.0
 
-                if anchors and len(num_words) <= 15:
+                if anchors and len(num_words) <= 16:
                     for w in num_words:
                         cx = (w["x0"] + w["x1"]) / 2.0
-                        idx = max(0, min(int(np.argmin([abs(cx - a) for a in anchors])), len(NUM_COLS_2_TO_14) - 1))
+                        idx = max(
+                            0,
+                            min(int(np.argmin([abs(cx - a) for a in anchors])), len(NUM_COLS_2_TO_14) - 1),
+                        )
                         val = parse_num_token(w["text"])
                         if val != 0.0 or rec[NUM_COLS_2_TO_14[idx]] == 0.0:
                             rec[NUM_COLS_2_TO_14[idx]] = val
@@ -214,6 +233,11 @@ def extract_pomis3_data(uploaded_file):
         grand_total_row = {"Group": "ALL", "1. Component": "Grand Total"}
         for col in NUM_COLS_2_TO_14:
             grand_total_row[col] = comp_df[col].sum() if col in comp_df.columns else 0.0
+
+    if grand_total_row is None:
+        grand_total_row = {"Group": "ALL", "1. Component": "Grand Total"}
+        for col in NUM_COLS_2_TO_14:
+            grand_total_row[col] = 0.0
 
     return grand_total_row, comp_df, report_month
 
@@ -242,7 +266,13 @@ def load_month_data(uploaded_file):
             None,
         )
         if grp_col:
-            comp_df["Group"] = comp_df[grp_col].astype(str).str.strip().str.upper().replace({"PKSF": "PKSF", "BANK": "Bank"})
+            comp_df["Group"] = (
+                comp_df[grp_col]
+                .astype(str)
+                .str.strip()
+                .str.upper()
+                .replace({"PKSF": "PKSF", "BANK": "Bank"})
+            )
         else:
             comp_df["Group"] = "PKSF"
 
@@ -312,7 +342,9 @@ def style_total_row(df: pd.DataFrame):
     def _highlight(row):
         comp = str(row.get("1. Component", ""))
         if comp.startswith("📌"):
-            return ["background-color: #EFF6FF; color: #1E3A8A; font-weight: 700; border-top: 2px solid #1E3A8A;"] * len(row)
+            return [
+                "background-color: #EFF6FF; color: #1E3A8A; font-weight: 700; border-top: 2px solid #1E3A8A;"
+            ] * len(row)
         return [""] * len(row)
 
     return styler.apply(_highlight, axis=1)
@@ -428,7 +460,9 @@ def build_pksf_vs_bank_tables(comp_df):
     prod_cmp = pd.merge(pksf_df, bank_df, on="1. Component", how="outer", suffixes=("_PKSF", "_Bank")).fillna(0.0)
     prod_cmp["Overdue Diff (Bank - PKSF)"] = prod_cmp["12. Total Overdue_Bank"] - prod_cmp["12. Total Overdue_PKSF"]
     prod_cmp["Bad Loan Diff (Bank - PKSF)"] = prod_cmp["9. Bad Loan (365+)_Bank"] - prod_cmp["9. Bad Loan (365+)_PKSF"]
-    prod_cmp["Outstanding Diff (Bank - PKSF)"] = prod_cmp["11. Total Outstanding_Bank"] - prod_cmp["11. Total Outstanding_PKSF"]
+    prod_cmp["Outstanding Diff (Bank - PKSF)"] = (
+        prod_cmp["11. Total Outstanding_Bank"] - prod_cmp["11. Total Outstanding_PKSF"]
+    )
 
     prod_view = prod_cmp[
         [
@@ -453,7 +487,10 @@ def build_pksf_vs_bank_tables(comp_df):
 def render_searched_product_due_card(title: str, comp_df: pd.DataFrame, query: str):
     if not (query or "").strip() or comp_df is None or comp_df.empty:
         return
-    st.markdown(f'<div class="due-box">🔍 <b>{title} — সার্চ ফলাফলের বকেয়া সারসংক্ষেপ:</b> <code>{query.strip()}</code></div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="due-box">🔍 <b>{title} — সার্চ ফলাফলের বকেয়া সারসংক্ষেপ:</b> <code>{query.strip()}</code></div>',
+        unsafe_allow_html=True,
+    )
     agg = comp_df.groupby("1. Component", as_index=False)[
         [
             "11. Total Outstanding",
@@ -520,78 +557,109 @@ f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী ম
 f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=["pdf", "xlsx", "csv"], key="m2")
 prod_search = st.sidebar.text_input("প্রোডাক্ট খুঁজুন:", placeholder="যেমন: JAGORON, AGROSOR, AG-SL")
 
-excel_sheets = {}
-data_store = {}
-
+raw_store = {}
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
     if up is not None:
         gt, comp_raw, lbl = load_month_data(up)
-        comp_filtered = filter_by_product_query(comp_raw, prod_search)
+        raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl}
 
-        buckets_view = append_total_row(build_four_buckets_df(comp_filtered), "📌 ৪টি বকেয়া খাত Total")
-        totals_view = append_total_row(build_three_totals_df(comp_filtered), "📌 ৩টি মূল স্থিতি Total")
-        savings_view = append_total_row(build_savings_df(comp_filtered), "📌 Overdue Savings Total")
-        grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_filtered)
+# ফাইল থেকে পাওয়া প্রোডাক্টের কুইক-পিক তালিকা
+available_products = []
+for tag in ("M2", "M1"):
+    if tag in raw_store and isinstance(raw_store[tag]["comp_raw"], pd.DataFrame) and not raw_store[tag]["comp_raw"].empty:
+        available_products = sorted(
+            raw_store[tag]["comp_raw"]["1. Component"].dropna().astype(str).unique().tolist()
+        )
+        break
 
-        data_store[tag] = {
-            "gt": gt,
-            "comp": comp_filtered,
-            "lbl": lbl,
-            "buckets": buckets_view,
-            "totals": totals_view,
-            "savings": savings_view,
-            "grp_sum": grp_sum,
-            "prod_cmp": prod_cmp,
-        }
+effective_query = prod_search.strip()
+if available_products:
+    picked_product = st.sidebar.selectbox(
+        "অথবা তালিকা থেকে প্রোডাক্ট বেছে নিন:",
+        ["(সব প্রোডাক্ট)"] + available_products,
+        index=0,
+    )
+    if not effective_query and picked_product != "(সব প্রোডাক্ট)":
+        effective_query = picked_product
 
-        if tag == "M2":
-            st.markdown("---")
-        st.subheader(f"📌 {title} — {lbl}")
+excel_sheets = {}
+data_store = {}
 
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Total Outstanding (11)", f"৳ {gt.get('11. Total Outstanding', 0):,.0f}")
-        k2.metric("Total Overdue (12)", f"৳ {gt.get('12. Total Overdue', 0):,.0f}")
-        k3.metric("Overdue Loan Out. (13)", f"৳ {gt.get('13. Overdue Loan Outstanding', 0):,.0f}")
-        k4.metric("Saving Balance Overdue (14)", f"৳ {gt.get('14. Saving Balance Of Overdue Loanee', 0):,.0f}")
+for tag in ("M1", "M2"):
+    if tag not in raw_store:
+        continue
+    title = raw_store[tag]["title"]
+    gt = raw_store[tag]["gt"]
+    comp_raw = raw_store[tag]["comp_raw"]
+    lbl = raw_store[tag]["lbl"]
 
-        render_searched_product_due_card(title, comp_filtered, prod_search)
+    comp_filtered = filter_by_product_query(comp_raw, effective_query)
+    buckets_view = append_total_row(build_four_buckets_df(comp_filtered), "📌 ৪টি বকেয়া খাত Total")
+    totals_view = append_total_row(build_three_totals_df(comp_filtered), "📌 ৩টি মূল স্থিতি Total")
+    savings_view = append_total_row(build_savings_df(comp_filtered), "📌 Overdue Savings Total")
+    grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_filtered)
 
+    data_store[tag] = {
+        "gt": gt,
+        "comp_raw": comp_raw,
+        "comp": comp_filtered,
+        "lbl": lbl,
+        "buckets": buckets_view,
+        "totals": totals_view,
+        "savings": savings_view,
+        "grp_sum": grp_sum,
+        "prod_cmp": prod_cmp,
+    }
+
+    if tag == "M2":
+        st.markdown("---")
+    st.subheader(f"📌 {title} — {lbl}")
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Outstanding (11)", f"৳ {gt.get('11. Total Outstanding', 0):,.0f}")
+    k2.metric("Total Overdue (12)", f"৳ {gt.get('12. Total Overdue', 0):,.0f}")
+    k3.metric("Overdue Loan Out. (13)", f"৳ {gt.get('13. Overdue Loan Outstanding', 0):,.0f}")
+    k4.metric("Saving Balance Overdue (14)", f"৳ {gt.get('14. Saving Balance Of Overdue Loanee', 0):,.0f}")
+
+    render_searched_product_due_card(title, comp_filtered, effective_query)
+
+    st.markdown(
+        '<div class="sec-card">১. ৪টি বকেয়া খাত (Watchful, Substandard, Doubtful, Bad Loan 365+ — নিচে Total সহ)</div>',
+        unsafe_allow_html=True,
+    )
+    if buckets_view is not None and not buckets_view.empty:
+        st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
+    else:
+        raw_cnt = 0 if comp_raw is None else len(comp_raw)
+        st.info(f"এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। (ফাইল থেকে মোট প্রোডাক্ট সারি পড়া হয়েছে: {raw_cnt})")
+
+    c_left, c_right = st.columns([1.35, 1])
+    with c_left:
         st.markdown(
-            '<div class="sec-card">১. ৪টি বকেয়া খাত (Watchful, Substandard, Doubtful, Bad Loan 365+ — নিচে Total সহ)</div>',
+            '<div class="sec-card">২. Total Outstanding, Total Overdue ও Overdue Loan Outstanding (নিচে Total সহ)</div>',
             unsafe_allow_html=True,
         )
-        if buckets_view is not None and not buckets_view.empty:
-            st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
+        if totals_view is not None and not totals_view.empty:
+            st.dataframe(style_total_row(totals_view), use_container_width=True, hide_index=True)
         else:
-            st.info("এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি।")
+            st.info("কোনো টোটাল ডেটা নেই।")
+    with c_right:
+        st.markdown(
+            '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Total সহ)</div>',
+            unsafe_allow_html=True,
+        )
+        if savings_view is not None and not savings_view.empty:
+            st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
+        else:
+            st.info("কোনো সঞ্চয় ডেটা নেই।")
 
-        c_left, c_right = st.columns([1.35, 1])
-        with c_left:
-            st.markdown(
-                '<div class="sec-card">২. Total Outstanding, Total Overdue ও Overdue Loan Outstanding (নিচে Total সহ)</div>',
-                unsafe_allow_html=True,
-            )
-            if totals_view is not None and not totals_view.empty:
-                st.dataframe(style_total_row(totals_view), use_container_width=True, hide_index=True)
-            else:
-                st.info("কোনো টোটাল ডেটা নেই।")
-        with c_right:
-            st.markdown(
-                '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Total সহ)</div>',
-                unsafe_allow_html=True,
-            )
-            if savings_view is not None and not savings_view.empty:
-                st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
-            else:
-                st.info("কোনো সঞ্চয় ডেটা নেই।")
+    with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪)"):
+        st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
 
-        with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪)"):
-            st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
-
-        excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
-        excel_sheets[f"{tag}_4_Buckets"] = buckets_view
-        excel_sheets[f"{tag}_3_Totals"] = totals_view
-        excel_sheets[f"{tag}_Savings_14"] = savings_view
+    excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
+    excel_sheets[f"{tag}_4_Buckets"] = buckets_view
+    excel_sheets[f"{tag}_3_Totals"] = totals_view
+    excel_sheets[f"{tag}_Savings_14"] = savings_view
 
 if "M1" in data_store and "M2" in data_store:
     st.markdown("---")
