@@ -85,31 +85,33 @@ def _valid_anchors(centers):
 
 def is_summary_name(name: str) -> bool:
     low = re.sub(r"\s+", " ", (name or "").strip().lower())
-    return low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"} or "total" in low
-
-
-def normalize_comp_name(val: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", " ", str(val or "").lower()).strip()
-    return re.sub(r"\s+", " ", s)
+    if low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"}:
+        return True
+    return low.startswith(("total ", "sub total", "grand total")) or low.endswith((" total", " subtotal"))
 
 
 def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
     if df is None or df.empty or "1. Component" not in df.columns:
-        return df
-    raw_q = (query or "").strip()
-    if not raw_q or raw_q.lower() in ("all", "সব", "সবগুলো", "(সব প্রোডাক্ট)"):
+        return pd.DataFrame() if df is None else df.iloc[0:0].copy()
+
+    q = (query or "").strip()
+    if not q or q in {"(সব প্রোডাক্ট)", "ALL", "সব", "সবগুলো"}:
         return df.reset_index(drop=True)
 
-    terms = [normalize_comp_name(t) for t in raw_q.split(",") if normalize_comp_name(t)]
+    terms = [re.sub(r"[^a-z0-9]+", "", t.lower()) for t in q.split(",") if t.strip()]
+    terms = [t for t in terms if t]
     if not terms:
         return df.reset_index(drop=True)
 
-    norm_series = df["1. Component"].apply(normalize_comp_name)
-    raw_series = df["1. Component"].astype(str).str.lower()
+    comp_raw = df["1. Component"].astype(str).str.lower()
+    comp_alnum = comp_raw.str.replace(r"[^a-z0-9]+", "", regex=True)
+
     mask = pd.Series(False, index=df.index)
-    for term in terms:
-        mask = mask | norm_series.str.contains(re.escape(term), na=False) | raw_series.str.contains(
-            re.escape(term), na=False
+    for t in terms:
+        mask = (
+            mask
+            | comp_raw.str.contains(re.escape(t), na=False)
+            | comp_alnum.str.contains(re.escape(t), na=False)
         )
     return df[mask].reset_index(drop=True)
 
@@ -197,7 +199,7 @@ def extract_pomis3_data(uploaded_file):
 
                 first_num_x0 = num_words[0]["x0"]
                 comp_name = re.sub(
-                    r"\s+", " ", " ".join(w["text"] for w in line_sorted if w["x1"] <= first_num_x0 + 2.0)
+                    r"\s+", " ", " ".join(w["text"] for w in line_sorted if w["x1"] <= first_num_x0 + 6.0)
                 ).strip()
                 if not comp_name or comp_name.lower() in {"pksf", "bank"} or re.fullmatch(r"[\d\s]+", comp_name):
                     continue
@@ -229,15 +231,10 @@ def extract_pomis3_data(uploaded_file):
     if not comp_df.empty:
         comp_df = comp_df.drop_duplicates(subset=["Group", "1. Component"], keep="first").reset_index(drop=True)
 
-    if grand_total_row is None and not comp_df.empty:
-        grand_total_row = {"Group": "ALL", "1. Component": "Grand Total"}
-        for col in NUM_COLS_2_TO_14:
-            grand_total_row[col] = comp_df[col].sum() if col in comp_df.columns else 0.0
-
     if grand_total_row is None:
         grand_total_row = {"Group": "ALL", "1. Component": "Grand Total"}
         for col in NUM_COLS_2_TO_14:
-            grand_total_row[col] = 0.0
+            grand_total_row[col] = float(comp_df[col].sum()) if (not comp_df.empty and col in comp_df.columns) else 0.0
 
     return grand_total_row, comp_df, report_month
 
@@ -563,14 +560,13 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
         gt, comp_raw, lbl = load_month_data(up)
         raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl}
 
-# ফাইল থেকে পাওয়া প্রোডাক্টের কুইক-পিক তালিকা
-available_products = []
-for tag in ("M2", "M1"):
-    if tag in raw_store and isinstance(raw_store[tag]["comp_raw"], pd.DataFrame) and not raw_store[tag]["comp_raw"].empty:
-        available_products = sorted(
-            raw_store[tag]["comp_raw"]["1. Component"].dropna().astype(str).unique().tolist()
-        )
-        break
+# সব আপলোডকৃত ফাইল থেকে পাওয়া প্রোডাক্টের তালিকা
+all_products = set()
+for b in raw_store.values():
+    df_c = b.get("comp_raw")
+    if isinstance(df_c, pd.DataFrame) and not df_c.empty and "1. Component" in df_c.columns:
+        all_products.update(df_c["1. Component"].dropna().astype(str).unique().tolist())
+available_products = sorted(all_products)
 
 effective_query = prod_search.strip()
 if available_products:
@@ -581,6 +577,11 @@ if available_products:
     )
     if not effective_query and picked_product != "(সব প্রোডাক্ট)":
         effective_query = picked_product
+
+if st.sidebar.button("🔄 সার্চ রিসেট করুন"):
+    st.session_state["m1"] = None
+    st.rerun() if False else None
+    effective_query = ""
 
 excel_sheets = {}
 data_store = {}
@@ -631,7 +632,13 @@ for tag in ("M1", "M2"):
         st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
     else:
         raw_cnt = 0 if comp_raw is None else len(comp_raw)
-        st.info(f"এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। (ফাইল থেকে মোট প্রোডাক্ট সারি পড়া হয়েছে: {raw_cnt})")
+        sample_names = (
+            [] if comp_raw is None or comp_raw.empty else comp_raw["1. Component"].head(8).tolist()
+        )
+        st.info(
+            f"এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। "
+            f"(পঠিত প্রোডাক্ট সারি: {raw_cnt} | নমুনা নাম: {sample_names})"
+        )
 
     c_left, c_right = st.columns([1.35, 1])
     with c_left:
