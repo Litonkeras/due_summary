@@ -27,6 +27,14 @@ st.markdown(
         font-weight: 600;
         color: #0F172A;
     }
+    .due-box {
+        background: #FFFBEB;
+        border: 1px solid #FDE68A;
+        border-left: 5px solid #D97706;
+        padding: 12px 16px;
+        border-radius: 8px;
+        margin: 8px 0 14px 0;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -37,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">১, ২ ও ৩ নম্বর সেকশনে Total সারি, ৪টি বকেয়া খাত, MoM তুলনা ও সবার নিচে PKSF vs Bank প্রোডাক্ট তুলনা।</div>',
+    '<div class="sub-title">প্রোডাক্ট সার্চসহ বকেয়া সারসংক্ষেপ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -78,6 +86,19 @@ def _valid_anchors(centers):
 def is_summary_name(name: str) -> bool:
     low = re.sub(r"\s+", " ", (name or "").strip().lower())
     return low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"} or "total" in low
+
+
+def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
+    if df is None or df.empty or "1. Component" not in df.columns:
+        return df
+    terms = [t.strip().lower() for t in (query or "").split(",") if t.strip()]
+    if not terms:
+        return df.reset_index(drop=True)
+    comp_series = df["1. Component"].astype(str).str.lower()
+    mask = pd.Series(False, index=df.index)
+    for term in terms:
+        mask = mask | comp_series.str.contains(re.escape(term), na=False)
+    return df[mask].reset_index(drop=True)
 
 
 def extract_pomis3_data(uploaded_file):
@@ -429,6 +450,31 @@ def build_pksf_vs_bank_tables(comp_df):
     return grp_sum, prod_view
 
 
+def render_searched_product_due_card(title: str, comp_df: pd.DataFrame, query: str):
+    if not (query or "").strip() or comp_df is None or comp_df.empty:
+        return
+    st.markdown(f'<div class="due-box">🔍 <b>{title} — সার্চ ফলাফলের বকেয়া সারসংক্ষেপ:</b> <code>{query.strip()}</code></div>', unsafe_allow_html=True)
+    agg = comp_df.groupby("1. Component", as_index=False)[
+        [
+            "11. Total Outstanding",
+            "12. Total Overdue",
+            "13. Overdue Loan Outstanding",
+            "9. Bad Loan (365+)",
+            "14. Saving Balance Of Overdue Loanee",
+        ]
+    ].sum()
+    for _, r in agg.iterrows():
+        out_v = float(r["11. Total Outstanding"])
+        ovd_v = float(r["12. Total Overdue"])
+        ovd_pct = (ovd_v / out_v * 100.0) if out_v > 0 else 0.0
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric(f"{r['1. Component']} — Overdue (12)", f"৳ {ovd_v:,.0f}", f"{ovd_pct:.2f}%")
+        c2.metric("Outstanding (11)", f"৳ {out_v:,.0f}")
+        c3.metric("Overdue Loan Out. (13)", f"৳ {r['13. Overdue Loan Outstanding']:,.0f}")
+        c4.metric("Bad Loan 365+ (9)", f"৳ {r['9. Bad Loan (365+)']:,.0f}")
+        c5.metric("Savings (14)", f"৳ {r['14. Saving Balance Of Overdue Loanee']:,.0f}")
+
+
 def style_risk_diff(val):
     if isinstance(val, (int, float)):
         if val < 0:
@@ -472,31 +518,24 @@ def build_excel(sheets: dict):
 st.sidebar.header("📂 ২ মাসের ফাইল আপলোড (MoM)")
 f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী মাস)", type=["pdf", "xlsx", "csv"], key="m1")
 f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=["pdf", "xlsx", "csv"], key="m2")
-prod_search = st.sidebar.text_input("প্রোডাক্ট খুঁজুন:", placeholder="JAGORON, AGROSOR, AG-SL")
+prod_search = st.sidebar.text_input("প্রোডাক্ট খুঁজুন:", placeholder="যেমন: JAGORON, AGROSOR, AG-SL")
 
 excel_sheets = {}
 data_store = {}
 
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
     if up is not None:
-        gt, comp_df, lbl = load_month_data(up)
-        if prod_search.strip() and not comp_df.empty and "1. Component" in comp_df.columns:
-            comp_df = comp_df[
-                comp_df["1. Component"].astype(str).str.contains(prod_search.strip(), case=False, na=False)
-            ].reset_index(drop=True)
+        gt, comp_raw, lbl = load_month_data(up)
+        comp_filtered = filter_by_product_query(comp_raw, prod_search)
 
-        buckets_df = build_four_buckets_df(comp_df)
-        totals_df = build_three_totals_df(comp_df)
-        savings_df = build_savings_df(comp_df)
-        grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_df)
-
-        buckets_view = append_total_row(buckets_df, "📌 ৪টি বকেয়া খাত Total")
-        totals_view = append_total_row(totals_df, "📌 ৩টি মূল স্থিতি Total")
-        savings_view = append_total_row(savings_df, "📌 Overdue Savings Total")
+        buckets_view = append_total_row(build_four_buckets_df(comp_filtered), "📌 ৪টি বকেয়া খাত Total")
+        totals_view = append_total_row(build_three_totals_df(comp_filtered), "📌 ৩টি মূল স্থিতি Total")
+        savings_view = append_total_row(build_savings_df(comp_filtered), "📌 Overdue Savings Total")
+        grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_filtered)
 
         data_store[tag] = {
             "gt": gt,
-            "comp": comp_df,
+            "comp": comp_filtered,
             "lbl": lbl,
             "buckets": buckets_view,
             "totals": totals_view,
@@ -515,14 +554,16 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
         k3.metric("Overdue Loan Out. (13)", f"৳ {gt.get('13. Overdue Loan Outstanding', 0):,.0f}")
         k4.metric("Saving Balance Overdue (14)", f"৳ {gt.get('14. Saving Balance Of Overdue Loanee', 0):,.0f}")
 
+        render_searched_product_due_card(title, comp_filtered, prod_search)
+
         st.markdown(
             '<div class="sec-card">১. ৪টি বকেয়া খাত (Watchful, Substandard, Doubtful, Bad Loan 365+ — নিচে Total সহ)</div>',
             unsafe_allow_html=True,
         )
-        if not buckets_view.empty:
+        if buckets_view is not None and not buckets_view.empty:
             st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
         else:
-            st.info("এই ফিল্টারে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি।")
+            st.info("এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি।")
 
         c_left, c_right = st.columns([1.35, 1])
         with c_left:
@@ -530,7 +571,7 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
                 '<div class="sec-card">২. Total Outstanding, Total Overdue ও Overdue Loan Outstanding (নিচে Total সহ)</div>',
                 unsafe_allow_html=True,
             )
-            if not totals_view.empty:
+            if totals_view is not None and not totals_view.empty:
                 st.dataframe(style_total_row(totals_view), use_container_width=True, hide_index=True)
             else:
                 st.info("কোনো টোটাল ডেটা নেই।")
@@ -539,7 +580,7 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
                 '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Total সহ)</div>',
                 unsafe_allow_html=True,
             )
-            if not savings_view.empty:
+            if savings_view is not None and not savings_view.empty:
                 st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
             else:
                 st.info("কোনো সঞ্চয় ডেটা নেই।")
@@ -558,7 +599,7 @@ if "M1" in data_store and "M2" in data_store:
 
     m1_t = data_store["M1"]["totals"]
     m2_t = data_store["M2"]["totals"]
-    if not m1_t.empty and not m2_t.empty:
+    if m1_t is not None and m2_t is not None and not m1_t.empty and not m2_t.empty:
         m1_t_clean = m1_t[~m1_t["1. Component"].astype(str).str.startswith("📌")]
         m2_t_clean = m2_t[~m2_t["1. Component"].astype(str).str.startswith("📌")]
         m1_agg = m1_t_clean.groupby("1. Component", as_index=False)[
@@ -589,7 +630,7 @@ if "M1" in data_store and "M2" in data_store:
 
     m1_s = data_store["M1"]["savings"]
     m2_s = data_store["M2"]["savings"]
-    if not m1_s.empty and not m2_s.empty:
+    if m1_s is not None and m2_s is not None and not m1_s.empty and not m2_s.empty:
         m1_s_clean = m1_s[~m1_s["1. Component"].astype(str).str.startswith("📌")]
         m2_s_clean = m2_s[~m2_s["1. Component"].astype(str).str.startswith("📌")]
         m1_s_agg = m1_s_clean.groupby("1. Component", as_index=False)[["Saving Balance Of Overdue Loanee (14)"]].sum()
@@ -623,12 +664,12 @@ if data_store:
     grp_sum = active_bundle["grp_sum"]
     prod_cmp = active_bundle["prod_cmp"]
 
-    if not grp_sum.empty:
+    if grp_sum is not None and not grp_sum.empty:
         st.markdown('<div class="sec-card">PKSF বনাম Bank সারসংক্ষেপ</div>', unsafe_allow_html=True)
         st.dataframe(grp_sum.style.format(precision=2), use_container_width=True, hide_index=True)
         excel_sheets["PKSF_vs_Bank_Summary"] = grp_sum
 
-    if not prod_cmp.empty:
+    if prod_cmp is not None and not prod_cmp.empty:
         st.markdown('<div class="sec-card">প্রোডাক্টভিত্তিক বকেয়া তুলনা (PKSF vs Bank)</div>', unsafe_allow_html=True)
         styled_pb = (
             prod_cmp.style.format(precision=2)
@@ -643,9 +684,9 @@ if data_store:
 if excel_sheets:
     st.markdown("---")
     st.download_button(
-        label="📥 Segmented POMIS-3 + Totals + PKSF vs Bank Excel ডাউনলোড (.xlsx)",
+        label="📥 Segmented POMIS-3 + Search + Totals Excel ডাউনলোড (.xlsx)",
         data=build_excel(excel_sheets),
-        file_name="POMIS3_Segmented_Overdue_Totals.xlsx",
+        file_name="POMIS3_Segmented_Overdue_Search.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
