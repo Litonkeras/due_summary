@@ -45,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">স্মার্ট প্রোডাক্ট সার্চ, বকেয়া সারসংক্ষেপ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
+    '<div class="sub-title">PKSF/Bank ফিল্টার, স্মার্ট প্রোডাক্ট সার্চ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -88,6 +88,15 @@ def is_summary_name(name: str) -> bool:
     if low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"}:
         return True
     return low.startswith(("total ", "sub total", "grand total")) or low.endswith((" total", " subtotal"))
+
+
+def filter_by_group(df: pd.DataFrame, group_choice: str) -> pd.DataFrame:
+    if df is None or df.empty or "Group" not in df.columns:
+        return pd.DataFrame() if df is None else df.copy()
+    if group_choice in ("সবগুলো (All)", "All", ""):
+        return df.reset_index(drop=True)
+    target = group_choice.strip().upper()
+    return df[df["Group"].astype(str).str.strip().str.upper() == target].reset_index(drop=True)
 
 
 def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
@@ -552,7 +561,20 @@ def build_excel(sheets: dict):
 st.sidebar.header("📂 ২ মাসের ফাইল আপলোড (MoM)")
 f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী মাস)", type=["pdf", "xlsx", "csv"], key="m1")
 f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=["pdf", "xlsx", "csv"], key="m2")
-prod_search = st.sidebar.text_input("প্রোডাক্ট খুঁজুন:", placeholder="যেমন: JAGORON, AGROSOR, AG-SL")
+
+st.sidebar.markdown("---")
+st.sidebar.header("🎛️ ফিল্টার ও সার্চ")
+group_filter = st.sidebar.radio(
+    "গ্রুপ ফিল্টার (PKSF / Bank):",
+    ["সবগুলো (All)", "PKSF", "Bank"],
+    horizontal=True,
+    key="group_filter",
+)
+prod_search = st.sidebar.text_input(
+    "প্রোডাক্ট খুঁজুন:",
+    placeholder="যেমন: JAGORON, AGROSOR, AG-SL",
+    key="prod_search",
+)
 
 raw_store = {}
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
@@ -560,12 +582,12 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
         gt, comp_raw, lbl = load_month_data(up)
         raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl}
 
-# সব আপলোডকৃত ফাইল থেকে পাওয়া প্রোডাক্টের তালিকা
+# নির্বাচিত গ্রুপ অনুযায়ী প্রোডাক্টের কুইক-পিক তালিকা
 all_products = set()
 for b in raw_store.values():
-    df_c = b.get("comp_raw")
-    if isinstance(df_c, pd.DataFrame) and not df_c.empty and "1. Component" in df_c.columns:
-        all_products.update(df_c["1. Component"].dropna().astype(str).unique().tolist())
+    df_g = filter_by_group(b.get("comp_raw"), group_filter)
+    if isinstance(df_g, pd.DataFrame) and not df_g.empty and "1. Component" in df_g.columns:
+        all_products.update(df_g["1. Component"].dropna().astype(str).unique().tolist())
 available_products = sorted(all_products)
 
 effective_query = prod_search.strip()
@@ -574,14 +596,10 @@ if available_products:
         "অথবা তালিকা থেকে প্রোডাক্ট বেছে নিন:",
         ["(সব প্রোডাক্ট)"] + available_products,
         index=0,
+        key="picked_product",
     )
     if not effective_query and picked_product != "(সব প্রোডাক্ট)":
         effective_query = picked_product
-
-if st.sidebar.button("🔄 সার্চ রিসেট করুন"):
-    st.session_state["m1"] = None
-    st.rerun() if False else None
-    effective_query = ""
 
 excel_sheets = {}
 data_store = {}
@@ -594,11 +612,16 @@ for tag in ("M1", "M2"):
     comp_raw = raw_store[tag]["comp_raw"]
     lbl = raw_store[tag]["lbl"]
 
-    comp_filtered = filter_by_product_query(comp_raw, effective_query)
+    comp_group = filter_by_group(comp_raw, group_filter)
+    comp_filtered = filter_by_product_query(comp_group, effective_query)
+
+    # সবার নিচের PKSF vs Bank তুলনার জন্য (শুধু প্রোডাক্ট সার্চ অ্যাপ্লাই, গ্রুপ ফিল্টার নয়)
+    comp_for_pb = filter_by_product_query(comp_raw, effective_query)
+    grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_for_pb)
+
     buckets_view = append_total_row(build_four_buckets_df(comp_filtered), "📌 ৪টি বকেয়া খাত Total")
     totals_view = append_total_row(build_three_totals_df(comp_filtered), "📌 ৩টি মূল স্থিতি Total")
     savings_view = append_total_row(build_savings_df(comp_filtered), "📌 Overdue Savings Total")
-    grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_filtered)
 
     data_store[tag] = {
         "gt": gt,
@@ -614,13 +637,25 @@ for tag in ("M1", "M2"):
 
     if tag == "M2":
         st.markdown("---")
-    st.subheader(f"📌 {title} — {lbl}")
+    grp_badge = "" if group_filter == "সবগুলো (All)" else f" | গ্রুপ: {group_filter}"
+    st.subheader(f"📌 {title} — {lbl}{grp_badge}")
+
+    if group_filter == "সবগুলো (All)":
+        k_out = gt.get("11. Total Outstanding", 0)
+        k_ovd = gt.get("12. Total Overdue", 0)
+        k_olo = gt.get("13. Overdue Loan Outstanding", 0)
+        k_sav = gt.get("14. Saving Balance Of Overdue Loanee", 0)
+    else:
+        k_out = comp_filtered["11. Total Outstanding"].sum() if not comp_filtered.empty else 0.0
+        k_ovd = comp_filtered["12. Total Overdue"].sum() if not comp_filtered.empty else 0.0
+        k_olo = comp_filtered["13. Overdue Loan Outstanding"].sum() if not comp_filtered.empty else 0.0
+        k_sav = comp_filtered["14. Saving Balance Of Overdue Loanee"].sum() if not comp_filtered.empty else 0.0
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Total Outstanding (11)", f"৳ {gt.get('11. Total Outstanding', 0):,.0f}")
-    k2.metric("Total Overdue (12)", f"৳ {gt.get('12. Total Overdue', 0):,.0f}")
-    k3.metric("Overdue Loan Out. (13)", f"৳ {gt.get('13. Overdue Loan Outstanding', 0):,.0f}")
-    k4.metric("Saving Balance Overdue (14)", f"৳ {gt.get('14. Saving Balance Of Overdue Loanee', 0):,.0f}")
+    k1.metric("Total Outstanding (11)", f"৳ {k_out:,.0f}")
+    k2.metric("Total Overdue (12)", f"৳ {k_ovd:,.0f}")
+    k3.metric("Overdue Loan Out. (13)", f"৳ {k_olo:,.0f}")
+    k4.metric("Saving Balance Overdue (14)", f"৳ {k_sav:,.0f}")
 
     render_searched_product_due_card(title, comp_filtered, effective_query)
 
@@ -636,7 +671,7 @@ for tag in ("M1", "M2"):
             [] if comp_raw is None or comp_raw.empty else comp_raw["1. Component"].head(8).tolist()
         )
         st.info(
-            f"এই সার্চে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। "
+            f"এই ফিল্টারে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। "
             f"(পঠিত প্রোডাক্ট সারি: {raw_cnt} | নমুনা নাম: {sample_names})"
         )
 
@@ -670,7 +705,8 @@ for tag in ("M1", "M2"):
 
 if "M1" in data_store and "M2" in data_store:
     st.markdown("---")
-    st.subheader(f"⚖️ Month-over-Month তুলনা: {data_store['M1']['lbl']} বনাম {data_store['M2']['lbl']}")
+    grp_badge = "" if group_filter == "সবগুলো (All)" else f" [{group_filter}]"
+    st.subheader(f"⚖️ Month-over-Month তুলনা{grp_badge}: {data_store['M1']['lbl']} বনাম {data_store['M2']['lbl']}")
 
     m1_t = data_store["M1"]["totals"]
     m2_t = data_store["M2"]["totals"]
@@ -759,9 +795,9 @@ if data_store:
 if excel_sheets:
     st.markdown("---")
     st.download_button(
-        label="📥 Segmented POMIS-3 + Search + Totals Excel ডাউনলোড (.xlsx)",
+        label="📥 Segmented POMIS-3 + PKSF/Bank Filter Excel ডাউনলোড (.xlsx)",
         data=build_excel(excel_sheets),
-        file_name="POMIS3_Segmented_Overdue_Search.xlsx",
+        file_name="POMIS3_Segmented_Overdue_Filtered.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
