@@ -2,7 +2,7 @@ streamlit
 pandas
 numpy
 openpyxl
+xlrd>=2.0.1
+odfpy
 pdfplumber
-pypdfium2
-opencv-python-headless
 google-genai
