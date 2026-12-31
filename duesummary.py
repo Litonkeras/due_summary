@@ -37,7 +37,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">কলাম ১–১১ বিশ্লেষণ, সূত্র যাচাই (8=2+4-7, 9=3+5-6), মাস ১ বনাম মাস ২ তুলনা ও মাল্টি-শিট Excel এক্সপোর্ট।</div>',
+    '<div class="sub-title">কলাম ১–১১ বিশ্লেষণ, সূত্র যাচাই (8=2+4-7, 9=3+5-6), ডাবল-কাউন্টিং মুক্ত KPI, মাস ১ বনাম মাস ২ তুলনা ও Excel এক্সপোর্ট।</div>',
     unsafe_allow_html=True,
 )
 
@@ -110,17 +110,33 @@ def parse_pomis2_pdf(uploaded_file):
                     if comp_candidate:
                         current_component = comp_candidate
 
-                    nums = [clean_num(c) for c in cells[cat_idx + 1 :] if c != ""]
+                    # সংখ্যার কলামগুলো (কলাম ২ থেকে ১১ = ১০টি সংখ্যা)
+                    raw_tail = [c for c in cells[cat_idx + 1 :] if c != ""]
+                    nums = [clean_num(c) for c in raw_tail]
+                    if len(nums) == 9 and raw_tail:
+                        parts = re.findall(r"\d+(?:\.\d+)?", raw_tail[-1].replace(",", ""))
+                        if len(parts) >= 2:
+                            nums[-1] = float(parts[0])
+                            nums.append(float(parts[1]))
                     while len(nums) < 10:
                         nums.append(0.0)
+                    nums = nums[:10]
 
-                    rec = {"Group": current_group, "1. Component": current_component, "Category": category}
+                    rec = {
+                        "Group": current_group,
+                        "1. Component": current_component,
+                        "Category": category,
+                    }
                     for i, col in enumerate(NUMERIC_COLS):
-                        rec[col] = nums[i] if i < len(nums) else 0.0
+                        rec[col] = nums[i]
                     rows.append(rec)
 
     df = pd.DataFrame(rows)
-    meta = {"report_month": report_month, "print_date": print_date, "footnotes": list(dict.fromkeys(footnotes))}
+    meta = {
+        "report_month": report_month,
+        "print_date": print_date,
+        "footnotes": list(dict.fromkeys(footnotes)),
+    }
     return (None if df.empty else df), meta
 
 
@@ -139,12 +155,30 @@ def load_any_file(uploaded_file):
 def check_formulas_and_ai(df):
     out = df.copy()
     if set(NUMERIC_COLS[:8]).issubset(out.columns):
-        calc_8 = out["2. Last Month Borrower No."] + out["4. Current Disbursement Borrower No."] - out["7. Fully Paid Borrower"]
-        calc_9 = out["3. Last Month Loan Outstanding"] + out["5. Current Disbursement Amount"] - out["6. Total Loan Recovery Amount"]
-        out["Col8_Check"] = np.where((out["8. End Month Borrower No."] - calc_8).abs() <= 1, "✅", "⚠️ অমিল")
+        calc_8 = (
+            out["2. Last Month Borrower No."]
+            + out["4. Current Disbursement Borrower No."]
+            - out["7. Fully Paid Borrower"]
+        )
+        calc_9 = (
+            out["3. Last Month Loan Outstanding"]
+            + out["5. Current Disbursement Amount"]
+            - out["6. Total Loan Recovery Amount"]
+        )
+        out["Col8_Diff"] = (out["8. End Month Borrower No."] - calc_8).round(0)
+        out["Col8_Check"] = np.where(out["Col8_Diff"].abs() <= 1, "✅", "⚠️ অমিল")
         out["Col9_Check"] = np.where((out["9. End Month Amount"] - calc_9).abs() <= 5, "✅", "⚠️ অমিল")
 
-    feats = [c for c in ["3. Last Month Loan Outstanding", "5. Current Disbursement Amount", "6. Total Loan Recovery Amount", "9. End Month Amount"] if c in out.columns]
+    feats = [
+        c
+        for c in [
+            "3. Last Month Loan Outstanding",
+            "5. Current Disbursement Amount",
+            "6. Total Loan Recovery Amount",
+            "9. End Month Amount",
+        ]
+        if c in out.columns
+    ]
     if len(out) >= 4 and len(feats) >= 2:
         preds = IsolationForest(contamination=0.2, random_state=42).fit_predict(out[feats].fillna(0))
         out["AI_Status"] = ["⚠️ নজরদারি" if p == -1 else "✅ স্বাভাবিক" for p in preds]
@@ -153,10 +187,37 @@ def check_formulas_and_ai(df):
     return out
 
 
+def get_dedup_totals(comp_df):
+    if comp_df.empty:
+        return comp_df
+    if {"Group", "1. Component", "Category"}.issubset(comp_df.columns):
+        tot = comp_df[comp_df["Category"].astype(str).str.lower() == "total"]
+        if not tot.empty:
+            return tot.drop_duplicates(subset=["Group", "1. Component"], keep="first").copy()
+    return comp_df.drop_duplicates().copy()
+
+
 def prepare_filtered_summary(df_raw, cat_filter, only_issues=False):
     base = df_raw.copy()
-    comp = base[~base["1. Component"].str.lower().str.contains("sub total|grand total", na=False)] if "1. Component" in base.columns else base
-    filtered = comp[comp["Category"] == cat_filter].copy() if (cat_filter != "সবগুলো (All)" and "Category" in comp.columns) else comp.copy()
+    if "1. Component" in base.columns:
+        comp = base[
+            ~base["1. Component"]
+            .astype(str)
+            .str.lower()
+            .str.contains(r"sub\s*total|grand\s*total|^total$", regex=True, na=False)
+        ].copy()
+    else:
+        comp = base.copy()
+
+    tot_rows = get_dedup_totals(comp)
+
+    if cat_filter != "সবগুলো (All)" and "Category" in comp.columns:
+        filtered = comp[comp["Category"] == cat_filter].copy()
+    else:
+        filtered = comp.copy()
+
+    if {"Group", "1. Component", "Category"}.issubset(filtered.columns):
+        filtered = filtered.drop_duplicates(subset=["Group", "1. Component", "Category"], keep="first")
 
     ai_df = check_formulas_and_ai(filtered)
     if only_issues:
@@ -166,7 +227,6 @@ def prepare_filtered_summary(df_raw, cat_filter, only_issues=False):
                 mask = mask | ai_df[chk].astype(str).str.contains("অমিল", na=False)
         ai_df = ai_df[mask].copy()
 
-    tot_rows = comp[comp["Category"] == "Total"] if "Category" in comp.columns else comp
     total_row = {"1. Component": "📌 Grand Total", "Category": cat_filter}
     for c in NUMERIC_COLS:
         if c in ai_df.columns:
@@ -193,7 +253,9 @@ def build_excel(m1_tbl, m2_tbl, mom_tbl, notes_list):
             m2_tbl.to_excel(writer, sheet_name="Month2_Summary", index=False)
         if mom_tbl is not None:
             mom_tbl.to_excel(writer, sheet_name="MoM_Comparison", index=False)
-        pd.DataFrame({"Audit_Footnotes_and_AI": notes_list or ["No notes."]}).to_excel(writer, sheet_name="Audit_Footnotes", index=False)
+        pd.DataFrame({"Audit_Footnotes_and_AI": notes_list or ["No notes."]}).to_excel(
+            writer, sheet_name="Audit_Footnotes", index=False
+        )
 
         h_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
         h_font = Font(color="FFFFFF", bold=True)
@@ -216,25 +278,50 @@ def render_month_block(title, label, meta, comp_df, tot_rows, tbl):
     amt_prev = tot_rows["3. Last Month Loan Outstanding"].sum()
     disb = tot_rows["5. Current Disbursement Amount"].sum()
     rec = tot_rows["6. Total Loan Recovery Amount"].sum()
+    borrowers_8 = tot_rows["8. End Month Borrower No."].sum()
     growth_pct = ((amt_end - amt_prev) / amt_prev * 100) if amt_prev > 0 else 0.0
     rec_disb_pct = (rec / disb * 100) if disb > 0 else 0.0
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("End Month Amount (9)", f"৳ {amt_end:,.0f}", f"{growth_pct:+.2f}% vs Last")
-    k2.metric("Borrowers (8)", f"{tot_rows['8. End Month Borrower No.'].sum():,.0f}")
+    k2.metric("Borrowers (8)", f"{borrowers_8:,.0f}")
     k3.metric("Disbursement (5)", f"৳ {disb:,.0f}")
     k4.metric("Recovery (6)", f"৳ {rec:,.0f}", f"{rec_disb_pct:.1f}% of Disb.")
     k5.metric("Fully Paid (7)", f"{tot_rows['7. Fully Paid Borrower'].sum():,.0f}")
 
-    if "Group" in comp_df.columns and "Category" in comp_df.columns:
-        g_tot = comp_df[comp_df["Category"] == "Total"].groupby("Group", as_index=False)[
-            ["8. End Month Borrower No.", "9. End Month Amount", "5. Current Disbursement Amount", "6. Total Loan Recovery Amount"]
+    if "Group" in tot_rows.columns:
+        g_tot = tot_rows.groupby("Group", as_index=False)[
+            [
+                "8. End Month Borrower No.",
+                "9. End Month Amount",
+                "5. Current Disbursement Amount",
+                "6. Total Loan Recovery Amount",
+            ]
         ].sum()
         if not g_tot.empty:
-            st.caption("PKSF বনাম Bank সাব-সামারি (Total ক্যাটাগরি)")
+            st.caption("PKSF বনাম Bank সাব-সামারি (Deduplicated Total)")
             st.dataframe(g_tot, use_container_width=True, hide_index=True)
 
     st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+    with st.expander(f"🔍 {title} — Borrowers (8) Row Audit"):
+        audit_cols = [
+            c
+            for c in [
+                "Group",
+                "1. Component",
+                "Category",
+                "2. Last Month Borrower No.",
+                "4. Current Disbursement Borrower No.",
+                "7. Fully Paid Borrower",
+                "8. End Month Borrower No.",
+                "Col8_Diff",
+                "Col8_Check",
+            ]
+            if c in tbl.columns
+        ]
+        st.dataframe(tbl[audit_cols], use_container_width=True, hide_index=True)
+
     return list(meta.get("footnotes", []))
 
 
@@ -267,13 +354,23 @@ if m1_ai is not None and m2_ai is not None:
     keys = [k for k in ["1. Component", "Category"] if k in m1_ai.columns and k in m2_ai.columns]
     avail_num = [c for c in NUMERIC_COLS if c in m1_ai.columns and c in m2_ai.columns]
 
-    merged = pd.merge(m1_ai[keys + avail_num], m2_ai[keys + avail_num], on=keys, suffixes=("_M1", "_M2"), how="outer").fillna(0.0)
+    merged = pd.merge(
+        m1_ai[keys + avail_num],
+        m2_ai[keys + avail_num],
+        on=keys,
+        suffixes=("_M1", "_M2"),
+        how="outer",
+    ).fillna(0.0)
     mom_df = merged[keys].copy()
     diff_cols = []
     for c in avail_num:
         dcol, pcol = f"{c} (Diff)", f"{c} (%)"
         mom_df[dcol] = merged[f"{c}_M2"] - merged[f"{c}_M1"]
-        mom_df[pcol] = np.where(merged[f"{c}_M1"].abs() > 0, (mom_df[dcol] / merged[f"{c}_M1"].replace(0, np.nan)) * 100.0, 0.0)
+        mom_df[pcol] = np.where(
+            merged[f"{c}_M1"].abs() > 0,
+            (mom_df[dcol] / merged[f"{c}_M1"].replace(0, np.nan)) * 100.0,
+            0.0,
+        )
         mom_df[pcol] = mom_df[pcol].fillna(0.0).round(2)
         diff_cols.append(dcol)
 
