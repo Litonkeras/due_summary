@@ -3,4 +3,6 @@ pandas
 numpy
 openpyxl
 pdfplumber
-scikit-learn
+pypdfium2
+opencv-python-headless
+google-genai
