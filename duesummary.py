@@ -54,7 +54,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS), CSV/TSV, JSON ও Image আপলোড সাপোর্ট, PKSF/Bank ফিল্টার, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
+    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS + HTML/CSV fallback), JSON ও Image আপলোড সাপোর্ট, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
     unsafe_allow_html=True,
 )
 
@@ -450,7 +450,7 @@ def _tabular_to_pomis3(df: pd.DataFrame):
     return gt, comp_df
 
 
-def load_universal_file(uploaded_file, reader_mode: str, gemini_model: str):
+def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model: str):
     name = uploaded_file.name.lower()
     raw_bytes = uploaded_file.getvalue()
     api_key = get_gemini_api_key()
@@ -471,13 +471,42 @@ def load_universal_file(uploaded_file, reader_mode: str, gemini_model: str):
         return gt, comp_df, f"{uploaded_file.name} ({r_month})", diag
 
     if name.endswith((".xlsx", ".xls", ".ods")):
-        engine = "odf" if name.endswith(".ods") else None
-        sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None, engine=engine)
+        engine_candidates = (
+            ["odf"]
+            if name.endswith(".ods")
+            else ["xlrd", "openpyxl"]
+            if name.endswith(".xls")
+            else ["openpyxl", "xlrd"]
+        )
+
+        sheets = None
+        last_err = None
+        for eng in engine_candidates:
+            try:
+                sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None, engine=eng)
+                break
+            except Exception as e:
+                last_err = e
+
+        if sheets is None:
+            head_txt = raw_bytes[:512].decode("utf-8", errors="ignore").lstrip().lower()
+            if head_txt.startswith(("<html", "<!doctype", "<table")):
+                tables = pd.read_html(io.BytesIO(raw_bytes))
+                sheets = {f"Table_{i+1}": t for i, t in enumerate(tables)}
+            else:
+                try:
+                    df_fallback = pd.read_csv(io.BytesIO(raw_bytes), sep=None, engine="python")
+                    sheets = {"Sheet1": df_fallback}
+                except Exception:
+                    diag["ai_error"] = f"Excel engine error: {last_err}"
+                    empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+                    return {"1. Component": "Grand Total"}, empty_df, uploaded_file.name, diag
+
         sheet_names = list(sheets.keys())
         chosen_sheet = st.sidebar.selectbox(
             f"শিট বেছে নিন ({uploaded_file.name}):",
             sheet_names,
-            key=f"sheet_{uploaded_file.name}",
+            key=f"sheet_{tag}_{uploaded_file.name}",
         )
         df = sheets[chosen_sheet]
         diag["preview_df"] = df
@@ -509,7 +538,6 @@ def load_universal_file(uploaded_file, reader_mode: str, gemini_model: str):
         diag["rows_detected"] = len(comp_df)
         return gt, comp_df, uploaded_file.name, diag
 
-    # Image files (PNG, JPG, JPEG, WEBP)
     mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
     ext = name.split(".")[-1]
     diag["image_bytes"] = raw_bytes
@@ -720,7 +748,7 @@ gemini_model = st.sidebar.selectbox("Gemini মডেল:", ["gemini-2.5-flash",
 raw_store = {}
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
     if up is not None:
-        gt, comp_raw, lbl, diag = load_universal_file(up, reader_mode, gemini_model)
+        gt, comp_raw, lbl, diag = load_universal_file(up, tag, reader_mode, gemini_model)
         raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl, "diag": diag}
 
 all_products = set()
@@ -763,7 +791,7 @@ for tag in ("M1", "M2"):
     grp_badge = "" if group_filter == "সবগুলো (All)" else f" | গ্রুপ: {group_filter}"
     st.subheader(f"📌 {title} — {lbl}{grp_badge}  `[{diag.get('engine', '')}: {diag.get('rows_detected', 0)} সারি]`")
     if diag.get("ai_error"):
-        st.warning(f"AI নোট: {diag['ai_error']}")
+        st.warning(f"নোট: {diag['ai_error']}")
     if diag.get("image_bytes"):
         st.image(diag["image_bytes"], caption=f"{title} আপলোডকৃত ছবি", use_container_width=True)
 
