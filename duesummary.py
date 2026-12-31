@@ -45,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">PKSF/Bank ফিল্টার, স্মার্ট প্রোডাক্ট সার্চ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
+    '<div class="sub-title">Watchful ফিক্স, PKSF/Bank ফিল্টার, স্মার্ট প্রোডাক্ট সার্চ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -66,21 +66,41 @@ COL_HEADERS_1_TO_14 = [
     "14. Saving Balance Of Overdue Loanee",
 ]
 NUM_COLS_2_TO_14 = COL_HEADERS_1_TO_14[1:]
-NUM_TOKEN_RE = re.compile(r"^-?\d[\d,]*(?:\.\d+)?$")
+NUM_TOKEN_RE = re.compile(r"^\(?-?\d[\d,]*(?:\.\d+)?\)?$")
+
+EXCEL_COL_KEYWORDS = {
+    2: ("standard", "loan"),
+    3: ("watchful", "overdue"),
+    4: ("watchful", "outstanding"),
+    5: ("substandard", "outstanding"),
+    6: ("substandard", "overdue"),
+    7: ("doubtful", "overdue"),
+    8: ("doubtful", "outstanding"),
+    9: ("bad", "loan"),
+    10: ("overdue/loan", "outstanding"),
+    11: ("total", "outstanding"),
+    12: ("total", "overdue"),
+    13: ("overdue", "loan", "outstanding"),
+    14: ("saving", "overdue"),
+}
 
 
 def parse_num_token(tok: str) -> float:
-    cleaned = tok.replace(",", "").strip()
+    cleaned = str(tok or "").replace(",", "").strip()
+    is_paren_neg = cleaned.startswith("(") and cleaned.endswith(")")
+    if is_paren_neg:
+        cleaned = cleaned[1:-1].strip()
     if cleaned in ("", "-", "o", "O"):
         return 0.0
     try:
-        return float(cleaned)
+        val = float(cleaned)
+        return -val if is_paren_neg else val
     except ValueError:
         return 0.0
 
 
 def _valid_anchors(centers):
-    return len(centers) == 13 and all(centers[i + 1] - centers[i] >= 12.0 for i in range(12))
+    return len(centers) == 13 and all(centers[i + 1] - centers[i] >= 8.0 for i in range(12))
 
 
 def is_summary_name(name: str) -> bool:
@@ -123,6 +143,49 @@ def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
             | comp_alnum.str.contains(re.escape(t), na=False)
         )
     return df[mask].reset_index(drop=True)
+
+
+def assign_by_midpoints(rec: dict, num_words: list, col_names: list, anchors: list):
+    anchors_sorted = sorted(anchors)
+    bounds = [
+        (anchors_sorted[i] + anchors_sorted[i + 1]) / 2.0
+        for i in range(len(anchors_sorted) - 1)
+    ]
+    assigned = set()
+
+    for w in num_words:
+        cx = (w["x0"] + w["x1"]) / 2.0
+        idx = 0
+        for b in bounds:
+            if cx >= b:
+                idx += 1
+            else:
+                break
+        idx = max(0, min(idx, len(col_names) - 1))
+        col = col_names[idx]
+        val = parse_num_token(w["text"])
+
+        if col not in assigned:
+            rec[col] = val
+            assigned.add(col)
+        elif val != 0.0:
+            rec[col] = val
+
+
+def match_excel_col(columns, col_num: int, col_name: str):
+    if col_name in columns:
+        return col_name
+    for c in columns:
+        s = str(c).strip().lower()
+        if s.startswith(f"{col_num}.") or s.startswith(f"{col_num} "):
+            return c
+    kws = EXCEL_COL_KEYWORDS.get(col_num)
+    if kws:
+        for c in columns:
+            s = str(c).strip().lower()
+            if all(k in s for k in kws):
+                return c
+    return None
 
 
 def extract_pomis3_data(uploaded_file):
@@ -218,15 +281,7 @@ def extract_pomis3_data(uploaded_file):
                     rec[col] = 0.0
 
                 if anchors and len(num_words) <= 16:
-                    for w in num_words:
-                        cx = (w["x0"] + w["x1"]) / 2.0
-                        idx = max(
-                            0,
-                            min(int(np.argmin([abs(cx - a) for a in anchors])), len(NUM_COLS_2_TO_14) - 1),
-                        )
-                        val = parse_num_token(w["text"])
-                        if val != 0.0 or rec[NUM_COLS_2_TO_14[idx]] == 0.0:
-                            rec[NUM_COLS_2_TO_14[idx]] = val
+                    assign_by_midpoints(rec, num_words, NUM_COLS_2_TO_14, anchors)
                 else:
                     for i, col in enumerate(NUM_COLS_2_TO_14[: len(num_words)]):
                         rec[col] = parse_num_token(num_words[i]["text"])
@@ -258,14 +313,16 @@ def load_month_data(uploaded_file):
     gt_mask = df.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
     gt_row = df[gt_mask].iloc[-1] if gt_mask.any() else df.iloc[-1]
     gt = {"1. Component": "Grand Total"}
+
     for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
-        matched = next((c for c in df.columns if str(c).strip().startswith(f"{i}")), None)
-        gt[col] = parse_num_token(str(gt_row[matched])) if matched is not None else 0.0
+        matched = match_excel_col(df.columns, i, col)
+        gt[col] = parse_num_token(gt_row[matched]) if matched is not None else 0.0
 
     comp_df = df[~gt_mask].copy() if gt_mask.any() else df.copy()
     first_col = comp_df.columns[0]
     if first_col != "1. Component":
         comp_df = comp_df.rename(columns={first_col: "1. Component"})
+
     if "Group" not in comp_df.columns:
         grp_col = next(
             (c for c in comp_df.columns if str(c).strip().lower() in ("group", "fund", "source", "component_group")),
@@ -283,11 +340,14 @@ def load_month_data(uploaded_file):
             comp_df["Group"] = "PKSF"
 
     for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
-        matched = next((c for c in comp_df.columns if str(c).strip().startswith(f"{i}")), None)
+        matched = match_excel_col(comp_df.columns, i, col)
         if matched is not None and matched != col:
-            comp_df[col] = comp_df[matched].apply(lambda x: parse_num_token(str(x)))
+            comp_df[col] = comp_df[matched].apply(parse_num_token)
         elif col not in comp_df.columns:
             comp_df[col] = 0.0
+        else:
+            comp_df[col] = comp_df[col].apply(parse_num_token)
+
     return gt, comp_df, uploaded_file.name
 
 
@@ -582,7 +642,6 @@ for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]
         gt, comp_raw, lbl = load_month_data(up)
         raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl}
 
-# নির্বাচিত গ্রুপ অনুযায়ী প্রোডাক্টের কুইক-পিক তালিকা
 all_products = set()
 for b in raw_store.values():
     df_g = filter_by_group(b.get("comp_raw"), group_filter)
@@ -615,7 +674,6 @@ for tag in ("M1", "M2"):
     comp_group = filter_by_group(comp_raw, group_filter)
     comp_filtered = filter_by_product_query(comp_group, effective_query)
 
-    # সবার নিচের PKSF vs Bank তুলনার জন্য (শুধু প্রোডাক্ট সার্চ অ্যাপ্লাই, গ্রুপ ফিল্টার নয়)
     comp_for_pb = filter_by_product_query(comp_raw, effective_query)
     grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_for_pb)
 
@@ -667,9 +725,7 @@ for tag in ("M1", "M2"):
         st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
     else:
         raw_cnt = 0 if comp_raw is None else len(comp_raw)
-        sample_names = (
-            [] if comp_raw is None or comp_raw.empty else comp_raw["1. Component"].head(8).tolist()
-        )
+        sample_names = [] if comp_raw is None or comp_raw.empty else comp_raw["1. Component"].head(8).tolist()
         st.info(
             f"এই ফিল্টারে কোনো বকেয়া খাতের ডেটা পাওয়া যায়নি। "
             f"(পঠিত প্রোডাক্ট সারি: {raw_cnt} | নমুনা নাম: {sample_names})"
@@ -795,9 +851,9 @@ if data_store:
 if excel_sheets:
     st.markdown("---")
     st.download_button(
-        label="📥 Segmented POMIS-3 + PKSF/Bank Filter Excel ডাউনলোড (.xlsx)",
+        label="📥 Segmented POMIS-3 + Watchful Fix Excel ডাউনলোড (.xlsx)",
         data=build_excel(excel_sheets),
-        file_name="POMIS3_Segmented_Overdue_Filtered.xlsx",
+        file_name="POMIS3_Segmented_Overdue_Watchful_Fixed.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
