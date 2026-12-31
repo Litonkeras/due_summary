@@ -45,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">আংশিক Grand Total Anchor ফিক্স, Watchful ম্যাপিং, PKSF/Bank ফিল্টার, স্মার্ট সার্চ, Total সারি, MoM ও PKSF vs Bank তুলনা।</div>',
+    '<div class="sub-title">০-সংরক্ষণ ও নিচে Grand Total, Watchful ফিক্স, PKSF/Bank ফিল্টার, স্মার্ট সার্চ, MoM ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -71,7 +71,7 @@ NUM_TOKEN_RE = re.compile(r"^\(?-?\d[\d,]*(?:\.\d+)?\)?$")
 EXCEL_COL_KEYWORDS = {
     2: ("standard", "loan"),
     3: ("watchful", "overdue"),
-    4: ("watchful", "outstanding"),
+    4: ("1-30", "outstanding"),
     5: ("substandard", "outstanding"),
     6: ("substandard", "overdue"),
     7: ("doubtful", "overdue"),
@@ -85,18 +85,33 @@ EXCEL_COL_KEYWORDS = {
 }
 
 
-def parse_num_token(tok: str) -> float:
-    cleaned = str(tok or "").replace(",", "").strip()
+def parse_num_token(tok) -> float:
+    if tok is None or (isinstance(tok, float) and np.isnan(tok)):
+        return 0.0
+    if isinstance(tok, (int, float, np.number)):
+        return float(tok)
+    cleaned = str(tok).replace(",", "").strip()
     is_paren_neg = cleaned.startswith("(") and cleaned.endswith(")")
     if is_paren_neg:
         cleaned = cleaned[1:-1].strip()
-    if cleaned in ("", "-", "o", "O"):
+    if cleaned in ("", "-", "–", "—", "o", "O", "nan", "NaN", "None", "null"):
         return 0.0
     try:
         val = float(cleaned)
         return -val if is_paren_neg else val
     except ValueError:
         return 0.0
+
+
+def normalize_numeric_df(df: pd.DataFrame, exclude_cols=("Group", "1. Component")) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if col in exclude_cols:
+            continue
+        out[col] = out[col].apply(parse_num_token).astype(float)
+    return out
 
 
 def _valid_anchors(centers):
@@ -150,7 +165,6 @@ def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
 
 def assign_by_midpoints(rec: dict, num_words: list, col_names: list, anchors: list):
     anchors_sorted = sorted(anchors)
-    # anchor সংখ্যা ১৩ না হলে (যেমন ৭টি) সবচেয়ে কাছের anchor-এ ম্যাপিং; ১৩ হলে midpoint boundary ব্যবহার
     if len(anchors_sorted) == len(col_names):
         bounds = [
             (anchors_sorted[i] + anchors_sorted[i + 1]) / 2.0
@@ -168,15 +182,23 @@ def assign_by_midpoints(rec: dict, num_words: list, col_names: list, anchors: li
             idx = max(0, min(idx, len(col_names) - 1))
             col = col_names[idx]
             val = parse_num_token(w["text"])
-            if col not in assigned or val != 0.0:
+            if col not in assigned:
                 rec[col] = val
                 assigned.add(col)
+            elif val != 0.0:
+                rec[col] = val
     else:
         for w in num_words:
             cx = (w["x0"] + w["x1"]) / 2.0
             nearest_a_idx = int(np.argmin([abs(cx - a) for a in anchors_sorted]))
-            ratio = nearest_a_idx / max(len(anchors_sorted) - 1, 1)
-            idx = int(round(ratio * (len(col_names) - 1)))
+            anchor_x = anchors_sorted[nearest_a_idx]
+            # সরাসরি x-অক্ষের আপেক্ষিক অবস্থান দিয়ে কলাম স্লট নির্ণয়
+            min_x, max_x = anchors_sorted[0], anchors_sorted[-1]
+            if max_x > min_x:
+                pos = (anchor_x - min_x) / (max_x - min_x)
+                idx = int(round(pos * (len(col_names) - 1)))
+            else:
+                idx = nearest_a_idx
             idx = max(0, min(idx, len(col_names) - 1))
             val = parse_num_token(w["text"])
             if val != 0.0 or rec[col_names[idx]] == 0.0:
@@ -195,6 +217,11 @@ def match_excel_col(columns, col_num: int, col_name: str):
         for c in columns:
             s = str(c).strip().lower()
             if all(k in s for k in kws):
+                return c
+    if col_num == 4:
+        for c in columns:
+            s = str(c).strip().lower()
+            if "watchful" in s and "outstanding" in s:
                 return c
     return None
 
@@ -311,16 +338,19 @@ def extract_pomis3_data(uploaded_file):
     comp_df = pd.DataFrame(comp_rows)
     if not comp_df.empty:
         comp_df = comp_df.drop_duplicates(subset=["Group", "1. Component"], keep="first").reset_index(drop=True)
+        comp_df = normalize_numeric_df(comp_df)
 
     if grand_total_row is None:
         grand_total_row = {"Group": "ALL", "1. Component": "Grand Total"}
         for col in NUM_COLS_2_TO_14:
             grand_total_row[col] = float(comp_df[col].sum()) if (not comp_df.empty and col in comp_df.columns) else 0.0
+    else:
+        for col in NUM_COLS_2_TO_14:
+            grand_total_row[col] = parse_num_token(grand_total_row.get(col, 0.0))
 
     diag = {
         "anchor_count": 0 if not anchors else len(anchors),
         "gt_values_count": len(gt_vals_seen),
-        "gt_values_sample": gt_vals_seen[:10],
     }
     return grand_total_row, comp_df, report_month, diag
 
@@ -333,12 +363,8 @@ def load_month_data(uploaded_file):
 
     df = pd.read_excel(uploaded_file) if name.endswith((".xlsx", ".xls")) else pd.read_csv(uploaded_file)
     gt_mask = df.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
-    gt_row = df[gt_mask].iloc[-1] if gt_mask.any() else df.iloc[-1]
+    gt_row = df[gt_mask].iloc[-1] if gt_mask.any() else None
     gt = {"1. Component": "Grand Total"}
-
-    for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
-        matched = match_excel_col(df.columns, i, col)
-        gt[col] = parse_num_token(gt_row[matched]) if matched is not None else 0.0
 
     comp_df = df[~gt_mask].copy() if gt_mask.any() else df.copy()
     first_col = comp_df.columns[0]
@@ -370,6 +396,12 @@ def load_month_data(uploaded_file):
         else:
             comp_df[col] = comp_df[col].apply(parse_num_token)
 
+        if gt_row is not None and matched is not None and matched in gt_row.index:
+            gt[col] = parse_num_token(gt_row[matched])
+        else:
+            gt[col] = float(comp_df[col].sum()) if not comp_df.empty else 0.0
+
+    comp_df = normalize_numeric_df(comp_df)
     return gt, comp_df, uploaded_file.name, {"anchor_count": 13, "gt_values_count": len(NUM_COLS_2_TO_14)}
 
 
@@ -384,13 +416,15 @@ def _ensure_comp_cols(comp_df: pd.DataFrame) -> pd.DataFrame:
     for col in NUM_COLS_2_TO_14:
         if col not in out.columns:
             out[col] = 0.0
+        else:
+            out[col] = out[col].apply(parse_num_token).astype(float)
     return out
 
 
-def append_total_row(df: pd.DataFrame, label: str = "📌 Total") -> pd.DataFrame:
+def append_grand_total_row(df: pd.DataFrame, label: str = "📌 Grand Total") -> pd.DataFrame:
     if df is None or df.empty:
         return df
-    out = df.copy()
+    out = normalize_numeric_df(df.copy())
     tot = {col: "" for col in out.columns}
     if "Group" in out.columns:
         tot["Group"] = "ALL"
@@ -399,7 +433,7 @@ def append_total_row(df: pd.DataFrame, label: str = "📌 Total") -> pd.DataFram
 
     for col in out.columns:
         if pd.api.types.is_numeric_dtype(out[col]):
-            tot[col] = float(out[col].sum())
+            tot[col] = float(out[col].fillna(0.0).sum())
 
     if "Overdue % (12/11)" in out.columns and {"Total Outstanding (11)", "Total Overdue (12)"}.issubset(out.columns):
         tot["Overdue % (12/11)"] = round(
@@ -419,7 +453,8 @@ def append_total_row(df: pd.DataFrame, label: str = "📌 Total") -> pd.DataFram
             2,
         )
 
-    return pd.concat([out, pd.DataFrame([tot])], ignore_index=True)
+    res = pd.concat([out, pd.DataFrame([tot])], ignore_index=True)
+    return normalize_numeric_df(res)
 
 
 def style_total_row(df: pd.DataFrame):
@@ -442,20 +477,22 @@ def build_four_buckets_df(comp_df):
     c = _ensure_comp_cols(comp_df)
     if c.empty:
         return pd.DataFrame()
-    return pd.DataFrame(
-        {
-            "Group": c["Group"],
-            "1. Component": c["1. Component"],
-            "Standard Loan (2)": c["2. Standard Loan"],
-            "Watchful Overdue (3)": c["3. Watchful Overdue"],
-            "Watchful Out. (4)": c["4. (1-30 Days) Loan Outstanding"],
-            "Substandard Out. (5)": c["5. Substandard (31-180 Days) Loan Outstanding"],
-            "Substandard Overdue (6)": c["6. Overdue"],
-            "Doubtful Overdue (7)": c["7. Doubtful Overdue (181-365)"],
-            "Doubtful Out. (8)": c["8. Loan Outstanding"],
-            "Bad Loan 365+ (9)": c["9. Bad Loan (365+)"],
-            "Bad Loan Out./Ref. (10)": c["10. Overdue/Loan Outstanding"],
-        }
+    return normalize_numeric_df(
+        pd.DataFrame(
+            {
+                "Group": c["Group"],
+                "1. Component": c["1. Component"],
+                "Standard Loan (2)": c["2. Standard Loan"],
+                "Watchful Overdue (3)": c["3. Watchful Overdue"],
+                "Watchful Out. (4)": c["4. (1-30 Days) Loan Outstanding"],
+                "Substandard Out. (5)": c["5. Substandard (31-180 Days) Loan Outstanding"],
+                "Substandard Overdue (6)": c["6. Overdue"],
+                "Doubtful Overdue (7)": c["7. Doubtful Overdue (181-365)"],
+                "Doubtful Out. (8)": c["8. Loan Outstanding"],
+                "Bad Loan 365+ (9)": c["9. Bad Loan (365+)"],
+                "Bad Loan Out./Ref. (10)": c["10. Overdue/Loan Outstanding"],
+            }
+        )
     )
 
 
@@ -477,7 +514,7 @@ def build_three_totals_df(comp_df):
         (out["Total Overdue (12)"] / out["Total Outstanding (11)"].replace(0, np.nan)) * 100.0,
         0.0,
     ).round(2)
-    return out
+    return normalize_numeric_df(out)
 
 
 def build_savings_df(comp_df):
@@ -498,7 +535,7 @@ def build_savings_df(comp_df):
         (out["Saving Balance Of Overdue Loanee (14)"] / out["Total Overdue (12)"].replace(0, np.nan)) * 100.0,
         0.0,
     ).round(2)
-    return out
+    return normalize_numeric_df(out)
 
 
 def build_pksf_vs_bank_tables(comp_df):
@@ -569,7 +606,7 @@ def build_pksf_vs_bank_tables(comp_df):
         ]
     ].sort_values(by=["12. Total Overdue_PKSF", "12. Total Overdue_Bank"], ascending=False).reset_index(drop=True)
 
-    return grp_sum, prod_view
+    return normalize_numeric_df(grp_sum), normalize_numeric_df(prod_view)
 
 
 def render_searched_product_due_card(title: str, comp_df: pd.DataFrame, query: str):
@@ -700,9 +737,9 @@ for tag in ("M1", "M2"):
     comp_for_pb = filter_by_product_query(comp_raw, effective_query)
     grp_sum, prod_cmp = build_pksf_vs_bank_tables(comp_for_pb)
 
-    buckets_view = append_total_row(build_four_buckets_df(comp_filtered), "📌 ৪টি বকেয়া খাত Total")
-    totals_view = append_total_row(build_three_totals_df(comp_filtered), "📌 ৩টি মূল স্থিতি Total")
-    savings_view = append_total_row(build_savings_df(comp_filtered), "📌 Overdue Savings Total")
+    buckets_view = append_grand_total_row(build_four_buckets_df(comp_filtered), "📌 Grand Total (৪টি বকেয়া খাত)")
+    totals_view = append_grand_total_row(build_three_totals_df(comp_filtered), "📌 Grand Total (৩টি মূল স্থিতি)")
+    savings_view = append_grand_total_row(build_savings_df(comp_filtered), "📌 Grand Total (Savings 14)")
 
     data_store[tag] = {
         "gt": gt,
@@ -722,15 +759,15 @@ for tag in ("M1", "M2"):
     st.subheader(f"📌 {title} — {lbl}{grp_badge}")
 
     if group_filter == "সবগুলো (All)":
-        k_out = gt.get("11. Total Outstanding", 0)
-        k_ovd = gt.get("12. Total Overdue", 0)
-        k_olo = gt.get("13. Overdue Loan Outstanding", 0)
-        k_sav = gt.get("14. Saving Balance Of Overdue Loanee", 0)
+        k_out = parse_num_token(gt.get("11. Total Outstanding", 0))
+        k_ovd = parse_num_token(gt.get("12. Total Overdue", 0))
+        k_olo = parse_num_token(gt.get("13. Overdue Loan Outstanding", 0))
+        k_sav = parse_num_token(gt.get("14. Saving Balance Of Overdue Loanee", 0))
     else:
-        k_out = comp_filtered["11. Total Outstanding"].sum() if not comp_filtered.empty else 0.0
-        k_ovd = comp_filtered["12. Total Overdue"].sum() if not comp_filtered.empty else 0.0
-        k_olo = comp_filtered["13. Overdue Loan Outstanding"].sum() if not comp_filtered.empty else 0.0
-        k_sav = comp_filtered["14. Saving Balance Of Overdue Loanee"].sum() if not comp_filtered.empty else 0.0
+        k_out = float(comp_filtered["11. Total Outstanding"].sum()) if not comp_filtered.empty else 0.0
+        k_ovd = float(comp_filtered["12. Total Overdue"].sum()) if not comp_filtered.empty else 0.0
+        k_olo = float(comp_filtered["13. Overdue Loan Outstanding"].sum()) if not comp_filtered.empty else 0.0
+        k_sav = float(comp_filtered["14. Saving Balance Of Overdue Loanee"].sum()) if not comp_filtered.empty else 0.0
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Total Outstanding (11)", f"৳ {k_out:,.0f}")
@@ -741,7 +778,7 @@ for tag in ("M1", "M2"):
     render_searched_product_due_card(title, comp_filtered, effective_query)
 
     st.markdown(
-        '<div class="sec-card">১. ৪টি বকেয়া খাত (Watchful, Substandard, Doubtful, Bad Loan 365+ — নিচে Total সহ)</div>',
+        '<div class="sec-card">১. ৪টি বকেয়া খাত (Watchful, Substandard, Doubtful, Bad Loan 365+ — নিচে Grand Total সহ)</div>',
         unsafe_allow_html=True,
     )
     if buckets_view is not None and not buckets_view.empty:
@@ -757,7 +794,7 @@ for tag in ("M1", "M2"):
     c_left, c_right = st.columns([1.35, 1])
     with c_left:
         st.markdown(
-            '<div class="sec-card">২. Total Outstanding, Total Overdue ও Overdue Loan Outstanding (নিচে Total সহ)</div>',
+            '<div class="sec-card">২. Total Outstanding, Total Overdue ও Overdue Loan Outstanding (নিচে Grand Total সহ)</div>',
             unsafe_allow_html=True,
         )
         if totals_view is not None and not totals_view.empty:
@@ -766,7 +803,7 @@ for tag in ("M1", "M2"):
             st.info("কোনো টোটাল ডেটা নেই।")
     with c_right:
         st.markdown(
-            '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Total সহ)</div>',
+            '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Grand Total সহ)</div>',
             unsafe_allow_html=True,
         )
         if savings_view is not None and not savings_view.empty:
@@ -780,105 +817,4 @@ for tag in ("M1", "M2"):
 
     excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
     excel_sheets[f"{tag}_4_Buckets"] = buckets_view
-    excel_sheets[f"{tag}_3_Totals"] = totals_view
-    excel_sheets[f"{tag}_Savings_14"] = savings_view
-
-if "M1" in data_store and "M2" in data_store:
-    st.markdown("---")
-    grp_badge = "" if group_filter == "সবগুলো (All)" else f" [{group_filter}]"
-    st.subheader(f"⚖️ Month-over-Month তুলনা{grp_badge}: {data_store['M1']['lbl']} বনাম {data_store['M2']['lbl']}")
-
-    m1_t = data_store["M1"]["totals"]
-    m2_t = data_store["M2"]["totals"]
-    if m1_t is not None and m2_t is not None and not m1_t.empty and not m2_t.empty:
-        m1_t_clean = m1_t[~m1_t["1. Component"].astype(str).str.startswith("📌")]
-        m2_t_clean = m2_t[~m2_t["1. Component"].astype(str).str.startswith("📌")]
-        m1_agg = m1_t_clean.groupby("1. Component", as_index=False)[
-            ["Total Outstanding (11)", "Total Overdue (12)", "Overdue Loan Outstanding (13)"]
-        ].sum()
-        m2_agg = m2_t_clean.groupby("1. Component", as_index=False)[
-            ["Total Outstanding (11)", "Total Overdue (12)", "Overdue Loan Outstanding (13)"]
-        ].sum()
-        merged_t = pd.merge(m1_agg, m2_agg, on="1. Component", suffixes=("_M1", "_M2"), how="outer").fillna(0.0)
-        mom_3 = pd.DataFrame(
-            {
-                "1. Component": merged_t["1. Component"],
-                "Total Out. Diff (11)": merged_t["Total Outstanding (11)_M2"] - merged_t["Total Outstanding (11)_M1"],
-                "Total Overdue Diff (12)": merged_t["Total Overdue (12)_M2"] - merged_t["Total Overdue (12)_M1"],
-                "Overdue Loan Out. Diff (13)": merged_t["Overdue Loan Outstanding (13)_M2"]
-                - merged_t["Overdue Loan Outstanding (13)_M1"],
-            }
-        )
-        mom_3 = append_total_row(mom_3, "📌 MoM 3-Totals Net")
-        st.markdown('<div class="sec-card">MoM ৩টি মূল স্থিতি খাতের পরিবর্তন</div>', unsafe_allow_html=True)
-        styled_3 = (
-            mom_3.style.format(precision=2)
-            .map(style_pos_diff, subset=["Total Out. Diff (11)"])
-            .map(style_risk_diff, subset=["Total Overdue Diff (12)", "Overdue Loan Out. Diff (13)"])
-        )
-        st.dataframe(styled_3, use_container_width=True, hide_index=True)
-        excel_sheets["MoM_3_Totals"] = mom_3
-
-    m1_s = data_store["M1"]["savings"]
-    m2_s = data_store["M2"]["savings"]
-    if m1_s is not None and m2_s is not None and not m1_s.empty and not m2_s.empty:
-        m1_s_clean = m1_s[~m1_s["1. Component"].astype(str).str.startswith("📌")]
-        m2_s_clean = m2_s[~m2_s["1. Component"].astype(str).str.startswith("📌")]
-        m1_s_agg = m1_s_clean.groupby("1. Component", as_index=False)[["Saving Balance Of Overdue Loanee (14)"]].sum()
-        m2_s_agg = m2_s_clean.groupby("1. Component", as_index=False)[["Saving Balance Of Overdue Loanee (14)"]].sum()
-        merged_s = pd.merge(m1_s_agg, m2_s_agg, on="1. Component", suffixes=("_M1", "_M2"), how="outer").fillna(0.0)
-        mom_s = pd.DataFrame(
-            {
-                "1. Component": merged_s["1. Component"],
-                "Savings M1 (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M1"],
-                "Savings M2 (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M2"],
-                "Savings Diff (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M2"]
-                - merged_s["Saving Balance Of Overdue Loanee (14)_M1"],
-            }
-        )
-        mom_s = append_total_row(mom_s, "📌 MoM Savings Net")
-        st.markdown('<div class="sec-card">MoM Saving Balance Of Overdue Loanee পরিবর্তন</div>', unsafe_allow_html=True)
-        st.dataframe(
-            mom_s.style.format(precision=2).map(style_pos_diff, subset=["Savings Diff (14)"]),
-            use_container_width=True,
-            hide_index=True,
-        )
-        excel_sheets["MoM_Savings_14"] = mom_s
-
-# সবার নিচে PKSF বনাম Bank প্রোডাক্টভিত্তিক বকেয়ার তুলনা
-if data_store:
-    active_tag = "M2" if "M2" in data_store else "M1"
-    active_bundle = data_store[active_tag]
-    st.markdown("---")
-    st.subheader(f"🏦 সবার নিচে: PKSF বনাম Bank প্রোডাক্টভিত্তিক বকেয়ার তুলনা ({active_bundle['lbl']})")
-
-    grp_sum = active_bundle["grp_sum"]
-    prod_cmp = active_bundle["prod_cmp"]
-
-    if grp_sum is not None and not grp_sum.empty:
-        st.markdown('<div class="sec-card">PKSF বনাম Bank সারসংক্ষেপ</div>', unsafe_allow_html=True)
-        st.dataframe(grp_sum.style.format(precision=2), use_container_width=True, hide_index=True)
-        excel_sheets["PKSF_vs_Bank_Summary"] = grp_sum
-
-    if prod_cmp is not None and not prod_cmp.empty:
-        st.markdown('<div class="sec-card">প্রোডাক্টভিত্তিক বকেয়া তুলনা (PKSF vs Bank)</div>', unsafe_allow_html=True)
-        styled_pb = (
-            prod_cmp.style.format(precision=2)
-            .map(style_risk_diff, subset=["Overdue Diff (Bank - PKSF)", "Bad Loan Diff (Bank - PKSF)"])
-            .map(style_pos_diff, subset=["Outstanding Diff (Bank - PKSF)"])
-        )
-        st.dataframe(styled_pb, use_container_width=True, hide_index=True)
-        excel_sheets["PKSF_vs_Bank_Product"] = prod_cmp
-    else:
-        st.info("তুলনা করার মতো প্রোডাক্ট ডেটা পাওয়া যায়নি।")
-
-if excel_sheets:
-    st.markdown("---")
-    st.download_button(
-        label="📥 Segmented POMIS-3 + Anchor Fix Excel ডাউনলোড (.xlsx)",
-        data=build_excel(excel_sheets),
-        file_name="POMIS3_Segmented_Overdue_Anchor_Fixed.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-else:
-    st.info("বাম পাশের সাইডবার থেকে মাস ১ এবং/অথবা মাস ২-এর POMIS-3 ফাইল আপলোড করুন।")
+    excel_
