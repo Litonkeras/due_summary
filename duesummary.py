@@ -110,6 +110,17 @@ EXCEL_COL_KEYWORDS = {
     14: ("saving", "overdue"),
 }
 
+BANNER_SKIP_TOKENS = (
+    "pomis-3 report",
+    "without service charge",
+    "with service charge",
+    "reporting month",
+    "branch name",
+    "statement on",
+    "print date",
+    "society for development",
+)
+
 ALL_UPLOAD_TYPES = [
     "pdf",
     "xlsx",
@@ -271,6 +282,8 @@ def normalize_numeric_df(df: pd.DataFrame, exclude_cols=("Group", "1. Component"
 def is_summary_name(name: str) -> bool:
     low = re.sub(r"\s+", " ", (name or "").strip().lower())
     if low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank", "component", "1. component"}:
+        return True
+    if any(tok in low for tok in BANNER_SKIP_TOKENS):
         return True
     return low.startswith(("total ", "sub total", "grand total")) or low.endswith((" total", " subtotal"))
 
@@ -465,7 +478,7 @@ def extract_pomis3_pdf(pdf_bytes: bytes):
         for col in NUM_COLS_2_TO_14:
             grand_total_row[col] = parse_num_token(grand_total_row.get(col, 0.0))
 
-    diag = {"engine": "pdfplumber Anchor", "rows_detected": len(comp_df)}
+    diag = {"engine": "pdfplumber Anchor", "rows_detected": len(comp_df), "mapped_ok": True}
     return grand_total_row, comp_df, report_month, diag
 
 
@@ -549,10 +562,26 @@ def _promote_header_if_needed(df: pd.DataFrame) -> pd.DataFrame:
     if best_row_idx is None:
         return df
 
-    new_cols = [
-        re.sub(r"\s+", " ", str(v)).strip() or f"Col_{i+1}"
-        for i, v in enumerate(df.iloc[best_row_idx].values)
-    ]
+    # ২-সারি হেডার থাকলে (যেমন Watchful + Overdue/Outstanding) একত্র করা
+    top_vals = [re.sub(r"\s+", " ", str(v)).strip() for v in df.iloc[best_row_idx].values]
+    next_vals = (
+        [re.sub(r"\s+", " ", str(v)).strip() for v in df.iloc[best_row_idx + 1].values]
+        if best_row_idx + 1 < len(df)
+        else []
+    )
+    next_is_subhdr = bool(next_vals) and all(
+        not NUM_TOKEN_RE.match(v.replace(",", "")) for v in next_vals if v and v.lower() != "nan"
+    ) and _score_header_row(next_vals) >= 2
+
+    new_cols = []
+    for i, tv in enumerate(top_vals):
+        sv = next_vals[i] if (next_is_subhdr and i < len(next_vals)) else ""
+        if tv and sv and tv.lower() != sv.lower() and sv.lower() != "nan":
+            combined = f"{tv} {sv}".strip()
+        else:
+            combined = tv or sv or f"Col_{i+1}"
+        new_cols.append(combined)
+
     seen = {}
     uniq_cols = []
     for c in new_cols:
@@ -560,7 +589,8 @@ def _promote_header_if_needed(df: pd.DataFrame) -> pd.DataFrame:
         seen[c] = cnt
         uniq_cols.append(c if cnt == 1 else f"{c}_{cnt}")
 
-    body = df.iloc[best_row_idx + 1 :].copy()
+    start_body = best_row_idx + (2 if next_is_subhdr else 1)
+    body = df.iloc[start_body:].copy()
     body.columns = uniq_cols
     return body.reset_index(drop=True)
 
@@ -606,7 +636,6 @@ def _smart_tabular_to_pomis3(df: pd.DataFrame):
     if work.empty:
         return {"1. Component": "Grand Total"}, empty_df, False
 
-    # Group কলাম বা মাঝের PKSF / Bank সেকশন হেডার শনাক্তকরণ
     grp_col = next(
         (c for c in work.columns if str(c).strip().lower() in ("group", "fund", "source", "component_group")),
         None,
@@ -624,7 +653,6 @@ def _smart_tabular_to_pomis3(df: pd.DataFrame):
     parsed_rows = []
     gt_row = None
 
-    # সংখ্যাযুক্ত কলামগুলো খুঁজে বের করা
     col_map = {}
     matched_count = 0
     for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
@@ -633,7 +661,6 @@ def _smart_tabular_to_pomis3(df: pd.DataFrame):
             col_map[i] = m
             matched_count += 1
 
-    # Positional fallback: যদি হেডার নামে ম্যাচ না করে কিন্তু যথেষ্ট সংখ্যাযুক্ত কলাম থাকে
     if matched_count < 3:
         numeric_candidates = []
         for c in work.columns:
@@ -649,6 +676,8 @@ def _smart_tabular_to_pomis3(df: pd.DataFrame):
         comp_raw = str(r.get(name_col, "") or "").strip()
         low = re.sub(r"\s+", " ", comp_raw.lower())
         if not comp_raw or low in ("nan", "none"):
+            continue
+        if any(tok in low for tok in BANNER_SKIP_TOKENS):
             continue
         if low == "pksf" or low.startswith("pksf "):
             current_group = "PKSF"
@@ -1009,12 +1038,17 @@ def build_pksf_vs_bank_tables(comp_df):
     return normalize_numeric_df(grp_sum), normalize_numeric_df(prod_view)
 
 
-def _rule_based_summary(topic: str, df: pd.DataFrame) -> str:
+def _rule_based_summary(topic: str, df: pd.DataFrame, mapped_ok: bool = True) -> str:
     if df is None or df.empty:
         return "এই বিষয়ের জন্য কোনো ডেটা পাওয়া যায়নি।"
     body = df[~df["1. Component"].astype(str).str.startswith("📌")] if "1. Component" in df.columns else df
     if body.empty:
         body = df
+
+    num_cols = [c for c in body.columns if pd.api.types.is_numeric_dtype(body[c])]
+    total_mag = float(body[num_cols].abs().sum().sum()) if num_cols else 0.0
+    if not mapped_ok or total_mag == 0.0:
+        return "কলাম পুরোপুরি ম্যাপ হয়নি বা সংখ্যাগত মান পাওয়া যায়নি; অনুগ্রহ করে Raw File Preview-এ শিট/কলাম যাচাই করুন।"
 
     if "৪টি বকেয়া" in topic:
         top_bad = body.sort_values("Bad Loan 365+ (9)", ascending=False).iloc[0] if "Bad Loan 365+ (9)" in body.columns else None
@@ -1065,14 +1099,14 @@ def _call_gemini_summary(topic: str, payload_json: str, model_name: str, api_key
     return (resp.text or "").strip()
 
 
-def render_topic_ai_summary(topic: str, df: pd.DataFrame, enable_ai: bool, model_name: str, key_prefix: str):
+def render_topic_ai_summary(topic: str, df: pd.DataFrame, enable_ai: bool, model_name: str, mapped_ok: bool = True):
     if df is None or df.empty:
         return
-    fallback_txt = _rule_based_summary(topic, df)
+    fallback_txt = _rule_based_summary(topic, df, mapped_ok=mapped_ok)
     api_key = get_gemini_api_key()
     summary_txt = fallback_txt
 
-    if enable_ai and api_key and genai is not None:
+    if enable_ai and mapped_ok and api_key and genai is not None:
         try:
             compact = df.head(12).to_dict(orient="records")
             summary_txt = _call_gemini_summary(topic, json.dumps(compact, ensure_ascii=False), model_name, api_key) or fallback_txt
@@ -1215,6 +1249,7 @@ for tag in ("M1", "M2"):
     comp_raw = raw_store[tag]["comp_raw"]
     lbl = raw_store[tag]["lbl"]
     diag = raw_store[tag]["diag"]
+    mapped_ok = diag.get("mapped_ok", True)
 
     comp_group = filter_by_group(comp_raw, group_filter)
     comp_filtered = filter_by_product_query(comp_group, effective_query)
@@ -1234,6 +1269,7 @@ for tag in ("M1", "M2"):
         "savings": savings_view,
         "grp_sum": grp_sum,
         "prod_cmp": prod_cmp,
+        "mapped_ok": mapped_ok,
     }
 
     if tag == "M2":
@@ -1242,7 +1278,7 @@ for tag in ("M1", "M2"):
     st.subheader(f"📌 {title} — {lbl}{grp_badge}  `[{diag.get('engine', '')}: {diag.get('rows_detected', 0)} সারি]`")
     if diag.get("ai_error"):
         st.warning(f"নোট: {diag['ai_error']}")
-    if not diag.get("mapped_ok", True) and diag.get("preview_df") is not None:
+    if not mapped_ok and diag.get("preview_df") is not None:
         st.info("POMIS-3 কলাম পুরোপুরি মেলেনি; নিচের Raw File Preview-এ মূল শিট/CSV দেখা যাচ্ছে।")
     if diag.get("image_bytes"):
         st.image(diag["image_bytes"], caption=f"{title} আপলোডকৃত ছবি", use_container_width=True)
@@ -1272,7 +1308,7 @@ for tag in ("M1", "M2"):
     )
     if buckets_view is not None and not buckets_view.empty:
         st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
-        render_topic_ai_summary(f"{title} — ৪টি বকেয়া খাত", buckets_view, enable_ai_summary, gemini_model, f"{tag}_b")
+        render_topic_ai_summary(f"{title} — ৪টি বকেয়া খাত", buckets_view, enable_ai_summary, gemini_model, mapped_ok=mapped_ok)
     else:
         st.info("এই ফিল্টারে কোনো প্রোডাক্ট ডেটা পাওয়া যায়নি।")
 
@@ -1284,7 +1320,7 @@ for tag in ("M1", "M2"):
         )
         if totals_view is not None and not totals_view.empty:
             st.dataframe(style_total_row(totals_view), use_container_width=True, hide_index=True)
-            render_topic_ai_summary(f"{title} — ৩টি মূল স্থিতি", totals_view, enable_ai_summary, gemini_model, f"{tag}_t")
+            render_topic_ai_summary(f"{title} — ৩টি মূল স্থিতি", totals_view, enable_ai_summary, gemini_model, mapped_ok=mapped_ok)
     with c_right:
         st.markdown(
             '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Grand Total সহ)</div>',
@@ -1292,7 +1328,7 @@ for tag in ("M1", "M2"):
         )
         if savings_view is not None and not savings_view.empty:
             st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
-            render_topic_ai_summary(f"{title} — Savings 14", savings_view, enable_ai_summary, gemini_model, f"{tag}_s")
+            render_topic_ai_summary(f"{title} — Savings 14", savings_view, enable_ai_summary, gemini_model, mapped_ok=mapped_ok)
 
     with st.expander(f"🧾 {title} — Raw File Preview / Grand Total"):
         if diag.get("preview_df") is not None and not diag["preview_df"].empty:
@@ -1308,6 +1344,7 @@ if "M1" in data_store and "M2" in data_store:
     st.markdown("---")
     st.subheader(f"⚖️ Month-over-Month তুলনা: {data_store['M1']['lbl']} বনাম {data_store['M2']['lbl']}")
     m1_t, m2_t = data_store["M1"]["totals"], data_store["M2"]["totals"]
+    mom_ok = data_store["M1"].get("mapped_ok", True) and data_store["M2"].get("mapped_ok", True)
     if m1_t is not None and m2_t is not None and not m1_t.empty and not m2_t.empty:
         m1_c = m1_t[~m1_t["1. Component"].astype(str).str.startswith("📌")].groupby("1. Component", as_index=False)[
             ["Total Outstanding (11)", "Total Overdue (12)", "Overdue Loan Outstanding (13)"]
@@ -1333,17 +1370,18 @@ if "M1" in data_store and "M2" in data_store:
             use_container_width=True,
             hide_index=True,
         )
-        render_topic_ai_summary("MoM তুলনা", mom_3, enable_ai_summary, gemini_model, "mom")
+        render_topic_ai_summary("MoM তুলনা", mom_3, enable_ai_summary, gemini_model, mapped_ok=mom_ok)
         excel_sheets["MoM_3_Totals"] = mom_3
 
 if data_store:
     active_bundle = data_store["M2"] if "M2" in data_store else data_store["M1"]
+    active_ok = active_bundle.get("mapped_ok", True)
     st.markdown("---")
     st.subheader(f"🏦 PKSF বনাম Bank প্রোডাক্টভিত্তিক বকেয়ার তুলনা ({active_bundle['lbl']})")
     if active_bundle["grp_sum"] is not None and not active_bundle["grp_sum"].empty:
         grp_view = append_grand_total_row(active_bundle["grp_sum"], "📌 Grand Total (PKSF + Bank)")
         st.dataframe(style_total_row(grp_view), use_container_width=True, hide_index=True)
-        render_topic_ai_summary("PKSF বনাম Bank সারসংক্ষেপ", grp_view, enable_ai_summary, gemini_model, "grp")
+        render_topic_ai_summary("PKSF বনাম Bank সারসংক্ষেপ", grp_view, enable_ai_summary, gemini_model, mapped_ok=active_ok)
         excel_sheets["PKSF_vs_Bank_Summary"] = grp_view
     if active_bundle["prod_cmp"] is not None and not active_bundle["prod_cmp"].empty:
         prod_view = append_grand_total_row(active_bundle["prod_cmp"], "📌 Grand Total (All Products)")
@@ -1354,7 +1392,7 @@ if data_store:
             use_container_width=True,
             hide_index=True,
         )
-        render_topic_ai_summary("PKSF বনাম Bank প্রোডাক্ট তুলনা", prod_view, enable_ai_summary, gemini_model, "prod")
+        render_topic_ai_summary("PKSF বনাম Bank প্রোডাক্ট তুলনা", prod_view, enable_ai_summary, gemini_model, mapped_ok=active_ok)
         excel_sheets["PKSF_vs_Bank_Product"] = prod_view
 
 if excel_sheets:
