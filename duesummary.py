@@ -45,7 +45,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">Watchful ফিক্স, PKSF/Bank ফিল্টার, স্মার্ট প্রোডাক্ট সার্চ, ৪টি বকেয়া খাত, ৩টি মূল স্থিতি খাত, Savings (14), MoM তুলনা ও PKSF vs Bank তুলনা।</div>',
+    '<div class="sub-title">আংশিক Grand Total Anchor ফিক্স, Watchful ম্যাপিং, PKSF/Bank ফিল্টার, স্মার্ট সার্চ, Total সারি, MoM ও PKSF vs Bank তুলনা।</div>',
     unsafe_allow_html=True,
 )
 
@@ -100,7 +100,10 @@ def parse_num_token(tok: str) -> float:
 
 
 def _valid_anchors(centers):
-    return len(centers) == 13 and all(centers[i + 1] - centers[i] >= 8.0 for i in range(12))
+    if not centers or not (5 <= len(centers) <= 16):
+        return False
+    s = sorted(centers)
+    return all(s[i + 1] - s[i] >= 6.0 for i in range(len(s) - 1))
 
 
 def is_summary_name(name: str) -> bool:
@@ -147,29 +150,37 @@ def filter_by_product_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
 
 def assign_by_midpoints(rec: dict, num_words: list, col_names: list, anchors: list):
     anchors_sorted = sorted(anchors)
-    bounds = [
-        (anchors_sorted[i] + anchors_sorted[i + 1]) / 2.0
-        for i in range(len(anchors_sorted) - 1)
-    ]
-    assigned = set()
-
-    for w in num_words:
-        cx = (w["x0"] + w["x1"]) / 2.0
-        idx = 0
-        for b in bounds:
-            if cx >= b:
-                idx += 1
-            else:
-                break
-        idx = max(0, min(idx, len(col_names) - 1))
-        col = col_names[idx]
-        val = parse_num_token(w["text"])
-
-        if col not in assigned:
-            rec[col] = val
-            assigned.add(col)
-        elif val != 0.0:
-            rec[col] = val
+    # anchor সংখ্যা ১৩ না হলে (যেমন ৭টি) সবচেয়ে কাছের anchor-এ ম্যাপিং; ১৩ হলে midpoint boundary ব্যবহার
+    if len(anchors_sorted) == len(col_names):
+        bounds = [
+            (anchors_sorted[i] + anchors_sorted[i + 1]) / 2.0
+            for i in range(len(anchors_sorted) - 1)
+        ]
+        assigned = set()
+        for w in num_words:
+            cx = (w["x0"] + w["x1"]) / 2.0
+            idx = 0
+            for b in bounds:
+                if cx >= b:
+                    idx += 1
+                else:
+                    break
+            idx = max(0, min(idx, len(col_names) - 1))
+            col = col_names[idx]
+            val = parse_num_token(w["text"])
+            if col not in assigned or val != 0.0:
+                rec[col] = val
+                assigned.add(col)
+    else:
+        for w in num_words:
+            cx = (w["x0"] + w["x1"]) / 2.0
+            nearest_a_idx = int(np.argmin([abs(cx - a) for a in anchors_sorted]))
+            ratio = nearest_a_idx / max(len(anchors_sorted) - 1, 1)
+            idx = int(round(ratio * (len(col_names) - 1)))
+            idx = max(0, min(idx, len(col_names) - 1))
+            val = parse_num_token(w["text"])
+            if val != 0.0 or rec[col_names[idx]] == 0.0:
+                rec[col_names[idx]] = val
 
 
 def match_excel_col(columns, col_num: int, col_name: str):
@@ -193,6 +204,7 @@ def extract_pomis3_data(uploaded_file):
     comp_rows = []
     grand_total_row = None
     anchors = None
+    gt_vals_seen = []
     current_group = "PKSF"
 
     with pdfplumber.open(uploaded_file) as pdf:
@@ -219,15 +231,20 @@ def extract_pomis3_data(uploaded_file):
                 else:
                     lines[-1].append(w)
 
+            best_centers = None
+            best_vals = None
             for line in lines:
                 line_sorted = sorted(line, key=lambda x: x["x0"])
                 txt_low = " ".join(w["text"] for w in line_sorted).lower()
                 if "grand total" in txt_low:
                     num_words = [w for w in line_sorted if NUM_TOKEN_RE.match(w["text"].strip())]
                     centers = [(w["x0"] + w["x1"]) / 2.0 for w in num_words]
-                    if _valid_anchors(centers):
-                        anchors = centers
-                        break
+                    if _valid_anchors(centers) and (best_centers is None or len(centers) > len(best_centers)):
+                        best_centers = centers
+                        best_vals = [parse_num_token(w["text"]) for w in num_words]
+            if best_centers:
+                anchors = best_centers
+                gt_vals_seen = best_vals or []
 
             for line in lines:
                 line_sorted = sorted(line, key=lambda x: x["x0"])
@@ -266,7 +283,7 @@ def extract_pomis3_data(uploaded_file):
                     continue
 
                 num_words = [w for w in line_sorted if NUM_TOKEN_RE.match(w["text"].strip())]
-                if len(num_words) < 6:
+                if len(num_words) < 5:
                     continue
 
                 first_num_x0 = num_words[0]["x0"]
@@ -300,14 +317,19 @@ def extract_pomis3_data(uploaded_file):
         for col in NUM_COLS_2_TO_14:
             grand_total_row[col] = float(comp_df[col].sum()) if (not comp_df.empty and col in comp_df.columns) else 0.0
 
-    return grand_total_row, comp_df, report_month
+    diag = {
+        "anchor_count": 0 if not anchors else len(anchors),
+        "gt_values_count": len(gt_vals_seen),
+        "gt_values_sample": gt_vals_seen[:10],
+    }
+    return grand_total_row, comp_df, report_month, diag
 
 
 def load_month_data(uploaded_file):
     name = uploaded_file.name.lower()
     if name.endswith(".pdf"):
-        gt, comp_df, r_month = extract_pomis3_data(uploaded_file)
-        return gt, comp_df, f"{uploaded_file.name} ({r_month})"
+        gt, comp_df, r_month, diag = extract_pomis3_data(uploaded_file)
+        return gt, comp_df, f"{uploaded_file.name} ({r_month})", diag
 
     df = pd.read_excel(uploaded_file) if name.endswith((".xlsx", ".xls")) else pd.read_csv(uploaded_file)
     gt_mask = df.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
@@ -348,7 +370,7 @@ def load_month_data(uploaded_file):
         else:
             comp_df[col] = comp_df[col].apply(parse_num_token)
 
-    return gt, comp_df, uploaded_file.name
+    return gt, comp_df, uploaded_file.name, {"anchor_count": 13, "gt_values_count": len(NUM_COLS_2_TO_14)}
 
 
 def _ensure_comp_cols(comp_df: pd.DataFrame) -> pd.DataFrame:
@@ -639,8 +661,8 @@ prod_search = st.sidebar.text_input(
 raw_store = {}
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
     if up is not None:
-        gt, comp_raw, lbl = load_month_data(up)
-        raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl}
+        gt, comp_raw, lbl, diag = load_month_data(up)
+        raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl, "diag": diag}
 
 all_products = set()
 for b in raw_store.values():
@@ -670,6 +692,7 @@ for tag in ("M1", "M2"):
     gt = raw_store[tag]["gt"]
     comp_raw = raw_store[tag]["comp_raw"]
     lbl = raw_store[tag]["lbl"]
+    diag = raw_store[tag]["diag"]
 
     comp_group = filter_by_group(comp_raw, group_filter)
     comp_filtered = filter_by_product_query(comp_group, effective_query)
@@ -751,7 +774,8 @@ for tag in ("M1", "M2"):
         else:
             st.info("কোনো সঞ্চয় ডেটা নেই।")
 
-    with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪)"):
+    with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪) ও Anchor তথ্য"):
+        st.caption(f"Anchors detected: {diag.get('anchor_count', 0)} | Grand Total numbers: {diag.get('gt_values_count', 0)}")
         st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
 
     excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
@@ -851,9 +875,9 @@ if data_store:
 if excel_sheets:
     st.markdown("---")
     st.download_button(
-        label="📥 Segmented POMIS-3 + Watchful Fix Excel ডাউনলোড (.xlsx)",
+        label="📥 Segmented POMIS-3 + Anchor Fix Excel ডাউনলোড (.xlsx)",
         data=build_excel(excel_sheets),
-        file_name="POMIS3_Segmented_Overdue_Watchful_Fixed.xlsx",
+        file_name="POMIS3_Segmented_Overdue_Anchor_Fixed.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
