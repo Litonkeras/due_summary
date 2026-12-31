@@ -192,7 +192,6 @@ def assign_by_midpoints(rec: dict, num_words: list, col_names: list, anchors: li
             cx = (w["x0"] + w["x1"]) / 2.0
             nearest_a_idx = int(np.argmin([abs(cx - a) for a in anchors_sorted]))
             anchor_x = anchors_sorted[nearest_a_idx]
-            # সরাসরি x-অক্ষের আপেক্ষিক অবস্থান দিয়ে কলাম স্লট নির্ণয়
             min_x, max_x = anchors_sorted[0], anchors_sorted[-1]
             if max_x > min_x:
                 pos = (anchor_x - min_x) / (max_x - min_x)
@@ -812,9 +811,114 @@ for tag in ("M1", "M2"):
             st.info("কোনো সঞ্চয় ডেটা নেই।")
 
     with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪) ও Anchor তথ্য"):
-        st.caption(f"Anchors detected: {diag.get('anchor_count', 0)} | Grand Total numbers: {diag.get('gt_values_count', 0)}")
+        st.caption(
+            f"Anchors detected: {diag.get('anchor_count', 0)} | "
+            f"Grand Total numbers: {diag.get('gt_values_count', 0)}"
+        )
         st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
 
     excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
     excel_sheets[f"{tag}_4_Buckets"] = buckets_view
-    excel_
+    excel_sheets[f"{tag}_3_Totals"] = totals_view
+    excel_sheets[f"{tag}_Savings_14"] = savings_view
+
+if "M1" in data_store and "M2" in data_store:
+    st.markdown("---")
+    grp_badge = "" if group_filter == "সবগুলো (All)" else f" [{group_filter}]"
+    st.subheader(f"⚖️ Month-over-Month তুলনা{grp_badge}: {data_store['M1']['lbl']} বনাম {data_store['M2']['lbl']}")
+
+    m1_t = data_store["M1"]["totals"]
+    m2_t = data_store["M2"]["totals"]
+    if m1_t is not None and m2_t is not None and not m1_t.empty and not m2_t.empty:
+        m1_t_clean = m1_t[~m1_t["1. Component"].astype(str).str.startswith("📌")]
+        m2_t_clean = m2_t[~m2_t["1. Component"].astype(str).str.startswith("📌")]
+        m1_agg = m1_t_clean.groupby("1. Component", as_index=False)[
+            ["Total Outstanding (11)", "Total Overdue (12)", "Overdue Loan Outstanding (13)"]
+        ].sum()
+        m2_agg = m2_t_clean.groupby("1. Component", as_index=False)[
+            ["Total Outstanding (11)", "Total Overdue (12)", "Overdue Loan Outstanding (13)"]
+        ].sum()
+        merged_t = pd.merge(m1_agg, m2_agg, on="1. Component", suffixes=("_M1", "_M2"), how="outer").fillna(0.0)
+        mom_3 = pd.DataFrame(
+            {
+                "1. Component": merged_t["1. Component"],
+                "Total Out. Diff (11)": merged_t["Total Outstanding (11)_M2"] - merged_t["Total Outstanding (11)_M1"],
+                "Total Overdue Diff (12)": merged_t["Total Overdue (12)_M2"] - merged_t["Total Overdue (12)_M1"],
+                "Overdue Loan Out. Diff (13)": merged_t["Overdue Loan Outstanding (13)_M2"]
+                - merged_t["Overdue Loan Outstanding (13)_M1"],
+            }
+        )
+        mom_3 = append_grand_total_row(mom_3, "📌 Grand Total (MoM 3-Totals)")
+        st.markdown('<div class="sec-card">MoM ৩টি মূল স্থিতি খাতের পরিবর্তন</div>', unsafe_allow_html=True)
+        styled_3 = (
+            mom_3.style.format(precision=2)
+            .map(style_pos_diff, subset=["Total Out. Diff (11)"])
+            .map(style_risk_diff, subset=["Total Overdue Diff (12)", "Overdue Loan Out. Diff (13)"])
+        )
+        st.dataframe(styled_3, use_container_width=True, hide_index=True)
+        excel_sheets["MoM_3_Totals"] = mom_3
+
+    m1_s = data_store["M1"]["savings"]
+    m2_s = data_store["M2"]["savings"]
+    if m1_s is not None and m2_s is not None and not m1_s.empty and not m2_s.empty:
+        m1_s_clean = m1_s[~m1_s["1. Component"].astype(str).str.startswith("📌")]
+        m2_s_clean = m2_s[~m2_s["1. Component"].astype(str).str.startswith("📌")]
+        m1_s_agg = m1_s_clean.groupby("1. Component", as_index=False)[["Saving Balance Of Overdue Loanee (14)"]].sum()
+        m2_s_agg = m2_s_clean.groupby("1. Component", as_index=False)[["Saving Balance Of Overdue Loanee (14)"]].sum()
+        merged_s = pd.merge(m1_s_agg, m2_s_agg, on="1. Component", suffixes=("_M1", "_M2"), how="outer").fillna(0.0)
+        mom_s = pd.DataFrame(
+            {
+                "1. Component": merged_s["1. Component"],
+                "Savings M1 (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M1"],
+                "Savings M2 (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M2"],
+                "Savings Diff (14)": merged_s["Saving Balance Of Overdue Loanee (14)_M2"]
+                - merged_s["Saving Balance Of Overdue Loanee (14)_M1"],
+            }
+        )
+        mom_s = append_grand_total_row(mom_s, "📌 Grand Total (MoM Savings)")
+        st.markdown('<div class="sec-card">MoM Saving Balance Of Overdue Loanee পরিবর্তন</div>', unsafe_allow_html=True)
+        st.dataframe(
+            mom_s.style.format(precision=2).map(style_pos_diff, subset=["Savings Diff (14)"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+        excel_sheets["MoM_Savings_14"] = mom_s
+
+if data_store:
+    active_tag = "M2" if "M2" in data_store else "M1"
+    active_bundle = data_store[active_tag]
+    st.markdown("---")
+    st.subheader(f"🏦 সবার নিচে: PKSF বনাম Bank প্রোডাক্টভিত্তিক বকেয়ার তুলনা ({active_bundle['lbl']})")
+
+    grp_sum = active_bundle["grp_sum"]
+    prod_cmp = active_bundle["prod_cmp"]
+
+    if grp_sum is not None and not grp_sum.empty:
+        grp_view = append_grand_total_row(grp_sum, "📌 Grand Total (PKSF + Bank)")
+        st.markdown('<div class="sec-card">PKSF বনাম Bank সারসংক্ষেপ</div>', unsafe_allow_html=True)
+        st.dataframe(style_total_row(grp_view), use_container_width=True, hide_index=True)
+        excel_sheets["PKSF_vs_Bank_Summary"] = grp_view
+
+    if prod_cmp is not None and not prod_cmp.empty:
+        prod_view = append_grand_total_row(prod_cmp, "📌 Grand Total (All Products)")
+        st.markdown('<div class="sec-card">প্রোডাক্টভিত্তিক বকেয়া তুলনা (PKSF vs Bank)</div>', unsafe_allow_html=True)
+        styled_pb = (
+            style_total_row(prod_view)
+            .map(style_risk_diff, subset=["Overdue Diff (Bank - PKSF)", "Bad Loan Diff (Bank - PKSF)"])
+            .map(style_pos_diff, subset=["Outstanding Diff (Bank - PKSF)"])
+        )
+        st.dataframe(styled_pb, use_container_width=True, hide_index=True)
+        excel_sheets["PKSF_vs_Bank_Product"] = prod_view
+    else:
+        st.info("তুলনা করার মতো প্রোডাক্ট ডেটা পাওয়া যায়নি।")
+
+if excel_sheets:
+    st.markdown("---")
+    st.download_button(
+        label="📥 Segmented POMIS-3 + Zero-Safe Grand Total Excel ডাউনলোড (.xlsx)",
+        data=build_excel(excel_sheets),
+        file_name="POMIS3_Segmented_Overdue_Zero_GrandTotal.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+else:
+    st.info("বাম পাশের সাইডবার থেকে মাস ১ এবং/অথবা মাস ২-এর POMIS-3 ফাইল আপলোড করুন।")
