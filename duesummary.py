@@ -42,6 +42,17 @@ st.markdown(
         font-weight: 600;
         color: #0F172A;
     }
+    .ai-box {
+        background: #F0F9FF;
+        border: 1px solid #BAE6FD;
+        border-left: 5px solid #0284C7;
+        padding: 10px 14px;
+        border-radius: 8px;
+        margin: 6px 0 12px 0;
+        color: #0C4A6E;
+        font-size: 14px;
+        line-height: 1.55;
+    }
     .due-box {
         background: #FFFBEB;
         border: 1px solid #FDE68A;
@@ -60,7 +71,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS + HTML-as-Excel/CSV fallback), JSON ও Image আপলোড সাপোর্ট, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
+    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS + HTML-as-Excel), CSV/TSV, JSON ও Image সাপোর্ট — স্মার্ট হেডার ডিটেকশন ও প্রতিটি বিষয়ের AI Summary।</div>',
     unsafe_allow_html=True,
 )
 
@@ -159,28 +170,29 @@ def _rows_to_df(rows):
         return None
     max_len = max(len(r) for r in rows)
     padded = [r + [""] * (max_len - len(r)) for r in rows]
-    headers = [h if h else f"Col_{i+1}" for i, h in enumerate(padded[0])]
-    # Duplicate header names unique করা
     seen = {}
     uniq_headers = []
-    for h in headers:
-        cnt = seen.get(h, 0) + 1
-        seen[h] = cnt
-        uniq_headers.append(h if cnt == 1 else f"{h}_{cnt}")
+    for i, h in enumerate(padded[0]):
+        base = h if h else f"Col_{i+1}"
+        cnt = seen.get(base, 0) + 1
+        seen[base] = cnt
+        uniq_headers.append(base if cnt == 1 else f"{base}_{cnt}")
     return pd.DataFrame(padded[1:], columns=uniq_headers)
 
 
 def _extract_html_tables(html_text: str):
-    # 1) pandas.read_html
     try:
         dfs = pd.read_html(io.StringIO(html_text))
-        valid = {f"Table_{i+1}": df for i, df in enumerate(dfs) if df is not None and not df.empty and df.shape[1] >= 2}
+        valid = {
+            f"Table_{i+1}": df
+            for i, df in enumerate(dfs)
+            if df is not None and not df.empty and df.shape[1] >= 2
+        }
         if valid:
             return valid
     except Exception:
         pass
 
-    # 2) BeautifulSoup
     if BeautifulSoup is not None:
         try:
             soup = BeautifulSoup(html_text, "html.parser")
@@ -188,7 +200,10 @@ def _extract_html_tables(html_text: str):
             for idx, tbl in enumerate(soup.find_all("table"), start=1):
                 rows = []
                 for tr in tbl.find_all("tr"):
-                    cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)).strip() for c in tr.find_all(["th", "td"])]
+                    cells = [
+                        re.sub(r"\s+", " ", c.get_text(" ", strip=True)).strip()
+                        for c in tr.find_all(["th", "td"])
+                    ]
                     if any(cells):
                         rows.append(cells)
                 df = _rows_to_df(rows)
@@ -199,7 +214,6 @@ def _extract_html_tables(html_text: str):
         except Exception:
             pass
 
-    # 3) Standard library HTMLParser
     try:
         parser = _SimpleTableParser()
         parser.feed(html_text)
@@ -230,7 +244,7 @@ def parse_num_token(tok) -> float:
         return 0.0
     if isinstance(tok, (int, float, np.number)):
         return float(tok)
-    cleaned = str(tok).replace(",", "").strip()
+    cleaned = str(tok).replace(",", "").replace("৳", "").strip()
     is_paren_neg = cleaned.startswith("(") and cleaned.endswith(")")
     if is_paren_neg:
         cleaned = cleaned[1:-1].strip()
@@ -256,7 +270,7 @@ def normalize_numeric_df(df: pd.DataFrame, exclude_cols=("Group", "1. Component"
 
 def is_summary_name(name: str) -> bool:
     low = re.sub(r"\s+", " ", (name or "").strip().lower())
-    if low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"}:
+    if low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank", "component", "1. component"}:
         return True
     return low.startswith(("total ", "sub total", "grand total")) or low.endswith((" total", " subtotal"))
 
@@ -492,8 +506,63 @@ Keep 0.0 for empty/dash cells. Do not shift columns.
         for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
             rec[col] = parse_num_token(item.get(str(i), item.get(i, 0.0)))
         rows.append(rec)
-    comp_df = normalize_numeric_df(pd.DataFrame(rows)) if rows else pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+    comp_df = (
+        normalize_numeric_df(pd.DataFrame(rows))
+        if rows
+        else pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+    )
     return gt, comp_df, r_month
+
+
+def _score_header_row(values):
+    score = 0
+    joined = " ".join(str(v).lower() for v in values if v is not None)
+    keywords = [
+        "component", "standard", "watchful", "substandard", "doubtful",
+        "bad loan", "overdue", "outstanding", "saving", "total", "1-30", "365",
+    ]
+    for kw in keywords:
+        if kw in joined:
+            score += 2
+    for v in values:
+        s = str(v).strip()
+        if re.match(r"^(?:[1-9]|1[0-4])[.)\s]", s):
+            score += 2
+    return score
+
+
+def _promote_header_if_needed(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    cur_score = _score_header_row(list(df.columns))
+    best_row_idx = None
+    best_score = cur_score
+
+    scan_limit = min(len(df), 20)
+    for idx in range(scan_limit):
+        row_vals = list(df.iloc[idx].values)
+        sc = _score_header_row(row_vals)
+        if sc > best_score and sc >= 4:
+            best_score = sc
+            best_row_idx = idx
+
+    if best_row_idx is None:
+        return df
+
+    new_cols = [
+        re.sub(r"\s+", " ", str(v)).strip() or f"Col_{i+1}"
+        for i, v in enumerate(df.iloc[best_row_idx].values)
+    ]
+    seen = {}
+    uniq_cols = []
+    for c in new_cols:
+        cnt = seen.get(c, 0) + 1
+        seen[c] = cnt
+        uniq_cols.append(c if cnt == 1 else f"{c}_{cnt}")
+
+    body = df.iloc[best_row_idx + 1 :].copy()
+    body.columns = uniq_cols
+    return body.reset_index(drop=True)
 
 
 def match_excel_col(columns, col_num: int, col_name: str):
@@ -501,7 +570,7 @@ def match_excel_col(columns, col_num: int, col_name: str):
         return col_name
     for c in columns:
         s = str(c).strip().lower()
-        if s.startswith(f"{col_num}.") or s.startswith(f"{col_num} "):
+        if re.match(rf"^{col_num}(?:[.):\s-]|$)", s):
             return c
     kws = EXCEL_COL_KEYWORDS.get(col_num)
     if kws:
@@ -517,6 +586,9 @@ def match_excel_col(columns, col_num: int, col_name: str):
         7: ("doubtful",),
         8: ("loan",),
         9: ("bad",),
+        11: ("outstanding",),
+        12: ("overdue",),
+        14: ("saving",),
     }
     for k in fallback.get(col_num, ()):
         for c in columns:
@@ -525,52 +597,97 @@ def match_excel_col(columns, col_num: int, col_name: str):
     return None
 
 
-def _tabular_to_pomis3(df: pd.DataFrame):
+def _smart_tabular_to_pomis3(df: pd.DataFrame):
+    empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
     if df is None or df.empty:
-        empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
-        return {"1. Component": "Grand Total"}, empty_df
+        return {"1. Component": "Grand Total"}, empty_df, False
 
-    work = df.dropna(how="all").copy()
+    work = _promote_header_if_needed(df.dropna(how="all").copy())
     if work.empty:
-        empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
-        return {"1. Component": "Grand Total"}, empty_df
+        return {"1. Component": "Grand Total"}, empty_df, False
 
-    gt_mask = work.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
-    gt_row = work[gt_mask].iloc[-1] if gt_mask.any() else None
+    # Group কলাম বা মাঝের PKSF / Bank সেকশন হেডার শনাক্তকরণ
+    grp_col = next(
+        (c for c in work.columns if str(c).strip().lower() in ("group", "fund", "source", "component_group")),
+        None,
+    )
+    name_col = next(
+        (
+            c
+            for c in work.columns
+            if any(k in str(c).strip().lower() for k in ("1. component", "component", "product", "particulars", "name"))
+        ),
+        work.columns[0],
+    )
+
+    current_group = "PKSF"
+    parsed_rows = []
+    gt_row = None
+
+    # সংখ্যাযুক্ত কলামগুলো খুঁজে বের করা
+    col_map = {}
+    matched_count = 0
+    for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
+        m = match_excel_col(work.columns, i, col)
+        if m is not None and m != name_col and m != grp_col:
+            col_map[i] = m
+            matched_count += 1
+
+    # Positional fallback: যদি হেডার নামে ম্যাচ না করে কিন্তু যথেষ্ট সংখ্যাযুক্ত কলাম থাকে
+    if matched_count < 3:
+        numeric_candidates = []
+        for c in work.columns:
+            if c in (name_col, grp_col):
+                continue
+            vals = work[c].apply(parse_num_token)
+            if (vals != 0.0).sum() >= max(1, min(3, len(work) // 3)):
+                numeric_candidates.append(c)
+        for idx_offset, c in enumerate(numeric_candidates[: len(NUM_COLS_2_TO_14)], start=2):
+            col_map.setdefault(idx_offset, c)
+
+    for _, r in work.iterrows():
+        comp_raw = str(r.get(name_col, "") or "").strip()
+        low = re.sub(r"\s+", " ", comp_raw.lower())
+        if not comp_raw or low in ("nan", "none"):
+            continue
+        if low == "pksf" or low.startswith("pksf "):
+            current_group = "PKSF"
+            continue
+        if low == "bank" or low.startswith("bank "):
+            current_group = "Bank"
+            continue
+        if "grand total" in low:
+            gt_row = r
+            continue
+        if is_summary_name(comp_raw):
+            continue
+
+        row_grp = current_group
+        if grp_col is not None:
+            g_val = str(r.get(grp_col, "") or "").strip().upper()
+            if "BANK" in g_val:
+                row_grp = "Bank"
+            elif "PKSF" in g_val:
+                row_grp = "PKSF"
+
+        rec = {"Group": row_grp, "1. Component": comp_raw}
+        for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
+            src_c = col_map.get(i)
+            rec[col] = parse_num_token(r[src_c]) if (src_c is not None and src_c in r.index) else 0.0
+        parsed_rows.append(rec)
+
     gt = {"1. Component": "Grand Total"}
-
-    comp_df = work[~gt_mask].copy() if gt_mask.any() else work.copy()
-    first_col = comp_df.columns[0]
-    if first_col != "1. Component":
-        comp_df = comp_df.rename(columns={first_col: "1. Component"})
-
-    if "Group" not in comp_df.columns:
-        grp_col = next(
-            (c for c in comp_df.columns if str(c).strip().lower() in ("group", "fund", "source", "component_group")),
-            None,
-        )
-        comp_df["Group"] = (
-            comp_df[grp_col].astype(str).str.strip().str.upper().replace({"PKSF": "PKSF", "BANK": "Bank"})
-            if grp_col
-            else "PKSF"
-        )
+    comp_df = normalize_numeric_df(pd.DataFrame(parsed_rows)) if parsed_rows else empty_df.copy()
 
     for i, col in enumerate(NUM_COLS_2_TO_14, start=2):
-        matched = match_excel_col(comp_df.columns, i, col)
-        if matched is not None and matched != col:
-            comp_df[col] = comp_df[matched].apply(parse_num_token)
-        elif col not in comp_df.columns:
-            comp_df[col] = 0.0
+        src_c = col_map.get(i)
+        if gt_row is not None and src_c is not None and src_c in gt_row.index:
+            gt[col] = parse_num_token(gt_row[src_c])
         else:
-            comp_df[col] = comp_df[col].apply(parse_num_token)
-        gt[col] = (
-            parse_num_token(gt_row[matched])
-            if (gt_row is not None and matched is not None and matched in gt_row.index)
-            else (float(comp_df[col].sum()) if not comp_df.empty else 0.0)
-        )
+            gt[col] = float(comp_df[col].sum()) if (not comp_df.empty and col in comp_df.columns) else 0.0
 
-    comp_df = normalize_numeric_df(comp_df)
-    return gt, comp_df
+    mapped_ok = (not comp_df.empty) and (matched_count >= 2 or len(col_map) >= 2)
+    return gt, comp_df, mapped_ok
 
 
 def _decode_text_fallback(raw_bytes: bytes):
@@ -582,11 +699,30 @@ def _decode_text_fallback(raw_bytes: bytes):
     return None
 
 
+def _read_csv_smart(raw_bytes: bytes, default_sep=None):
+    decoded = _decode_text_fallback(raw_bytes) or ""
+    seps = [default_sep, ",", "\t", ";", "|"] if default_sep is None else [default_sep, ",", "\t", ";"]
+    for sep in seps:
+        try:
+            df = pd.read_csv(io.StringIO(decoded), sep=sep, engine="python")
+            if df is not None and not df.empty and df.shape[1] >= 2:
+                return df
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+
 def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model: str):
     name = uploaded_file.name.lower()
     raw_bytes = uploaded_file.getvalue()
     api_key = get_gemini_api_key()
-    diag = {"engine": name.split(".")[-1].upper(), "rows_detected": 0, "preview_df": None, "image_bytes": None}
+    diag = {
+        "engine": name.split(".")[-1].upper(),
+        "rows_detected": 0,
+        "preview_df": None,
+        "image_bytes": None,
+        "mapped_ok": True,
+    }
 
     if name.endswith(".pdf"):
         gt, comp_df, r_month, p_diag = extract_pomis3_pdf(raw_bytes)
@@ -635,22 +771,13 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
                 )
                 if is_html_like:
                     sheets = _extract_html_tables(decoded)
-
                 if sheets is None:
-                    for sep in (None, "\t", ",", ";", "|"):
-                        try:
-                            df_try = pd.read_csv(io.StringIO(decoded), sep=sep, engine="python")
-                            if df_try is not None and not df_try.empty and df_try.shape[1] >= 2:
-                                sheets = {"Sheet1": df_try}
-                                break
-                        except Exception:
-                            continue
+                    df_csv = _read_csv_smart(raw_bytes)
+                    if not df_csv.empty:
+                        sheets = {"Sheet1": df_csv}
 
         if sheets is None:
-            diag["ai_error"] = (
-                f"ফাইলটি Excel/HTML/CSV টেবিল হিসেবে পড়া যায়নি "
-                f"(header={raw_bytes[:20]!r}, last_err={last_err})"
-            )
+            diag["ai_error"] = f"ফাইলটি পড়া যায়নি (header={raw_bytes[:20]!r}, last_err={last_err})"
             empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
             return {"1. Component": "Grand Total"}, empty_df, uploaded_file.name, diag
 
@@ -662,19 +789,21 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
         )
         df = sheets[chosen_sheet]
         diag["preview_df"] = df
-        gt, comp_df = _tabular_to_pomis3(df)
+        gt, comp_df, mapped_ok = _smart_tabular_to_pomis3(df)
         prefix = "HTML-as-Excel" if is_html_like else name.split(".")[-1].upper()
         diag["engine"] = f"{prefix} ({chosen_sheet})"
         diag["rows_detected"] = len(comp_df)
+        diag["mapped_ok"] = mapped_ok
         return gt, comp_df, f"{uploaded_file.name} [{chosen_sheet}]", diag
 
     if name.endswith((".csv", ".tsv")):
-        sep = "\t" if name.endswith(".tsv") else None
-        df = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, engine="python")
+        default_sep = "\t" if name.endswith(".tsv") else None
+        df = _read_csv_smart(raw_bytes, default_sep=default_sep)
         diag["preview_df"] = df
-        gt, comp_df = _tabular_to_pomis3(df)
+        gt, comp_df, mapped_ok = _smart_tabular_to_pomis3(df)
         diag["engine"] = "TSV" if name.endswith(".tsv") else "CSV"
         diag["rows_detected"] = len(comp_df)
+        diag["mapped_ok"] = mapped_ok
         return gt, comp_df, uploaded_file.name, diag
 
     if name.endswith(".json"):
@@ -686,9 +815,10 @@ def load_universal_file(uploaded_file, tag: str, reader_mode: str, gemini_model:
         else:
             df = pd.json_normalize(payload)
         diag["preview_df"] = df
-        gt, comp_df = _tabular_to_pomis3(df)
+        gt, comp_df, mapped_ok = _smart_tabular_to_pomis3(df)
         diag["engine"] = "JSON"
         diag["rows_detected"] = len(comp_df)
+        diag["mapped_ok"] = mapped_ok
         return gt, comp_df, uploaded_file.name, diag
 
     mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
@@ -879,6 +1009,79 @@ def build_pksf_vs_bank_tables(comp_df):
     return normalize_numeric_df(grp_sum), normalize_numeric_df(prod_view)
 
 
+def _rule_based_summary(topic: str, df: pd.DataFrame) -> str:
+    if df is None or df.empty:
+        return "এই বিষয়ের জন্য কোনো ডেটা পাওয়া যায়নি।"
+    body = df[~df["1. Component"].astype(str).str.startswith("📌")] if "1. Component" in df.columns else df
+    if body.empty:
+        body = df
+
+    if "৪টি বকেয়া" in topic:
+        top_bad = body.sort_values("Bad Loan 365+ (9)", ascending=False).iloc[0] if "Bad Loan 365+ (9)" in body.columns else None
+        tot_bad = float(body["Bad Loan 365+ (9)"].sum()) if "Bad Loan 365+ (9)" in body.columns else 0.0
+        tot_watch = float(body["Watchful Overdue (3)"].sum()) if "Watchful Overdue (3)" in body.columns else 0.0
+        top_txt = f"সবচেয়ে বেশি Bad Loan 365+ রয়েছে **{top_bad['1. Component']}** (৳ {float(top_bad['Bad Loan 365+ (9)']):,.0f})-এ।" if top_bad is not None else ""
+        return f"মোট Watchful Overdue ৳ {tot_watch:,.0f} এবং Bad Loan 365+ ৳ {tot_bad:,.0f}। {top_txt}"
+
+    if "মূল স্থিতি" in topic:
+        out_v = float(body["Total Outstanding (11)"].sum()) if "Total Outstanding (11)" in body.columns else 0.0
+        ovd_v = float(body["Total Overdue (12)"].sum()) if "Total Overdue (12)" in body.columns else 0.0
+        pct = (ovd_v / out_v * 100.0) if out_v > 0 else 0.0
+        top_ovd = body.sort_values("Total Overdue (12)", ascending=False).iloc[0] if "Total Overdue (12)" in body.columns else None
+        top_txt = f"শীর্ষ বকেয়া প্রোডাক্ট **{top_ovd['1. Component']}** (৳ {float(top_ovd['Total Overdue (12)']):,.0f})।" if top_ovd is not None else ""
+        return f"মোট বকেয়ার হার **{pct:.2f}%** (Overdue ৳ {ovd_v:,.0f} / Outstanding ৳ {out_v:,.0f})। {top_txt}"
+
+    if "Savings" in topic:
+        ovd_v = float(body["Total Overdue (12)"].sum()) if "Total Overdue (12)" in body.columns else 0.0
+        sav_v = float(body["Saving Balance Of Overdue Loanee (14)"].sum()) if "Saving Balance Of Overdue Loanee (14)" in body.columns else 0.0
+        cov = (sav_v / ovd_v * 100.0) if ovd_v > 0 else 0.0
+        return f"বকেয়া ঋণগ্রহীতার সঞ্চয় কভারেজ **{cov:.2f}%** (সঞ্চয় ৳ {sav_v:,.0f} বনাম Overdue ৳ {ovd_v:,.0f})।"
+
+    if "MoM" in topic:
+        d_ovd = float(body["Total Overdue Diff (12)"].sum()) if "Total Overdue Diff (12)" in body.columns else 0.0
+        d_out = float(body["Total Out. Diff (11)"].sum()) if "Total Out. Diff (11)" in body.columns else 0.0
+        trend = "বেড়েছে" if d_ovd > 0 else ("কমেছে" if d_ovd < 0 else "অপরিবর্তিত")
+        return f"মাসিক পরিবর্তনে Total Outstanding ৳ {d_out:,.0f} এবং Total Overdue **{trend}** (৳ {d_ovd:,.0f})।"
+
+    if "PKSF বনাম Bank" in topic:
+        if "12. Total Overdue" in body.columns and "Group" in body.columns:
+            p = float(body[body["Group"].astype(str).str.upper() == "PKSF"]["12. Total Overdue"].sum())
+            b = float(body[body["Group"].astype(str).str.upper() == "BANK"]["12. Total Overdue"].sum())
+            return f"PKSF-এর Overdue ৳ {p:,.0f} এবং Bank-এর Overdue ৳ {b:,.0f}।"
+        if "Overdue Diff (Bank - PKSF)" in body.columns:
+            diff = float(body["Overdue Diff (Bank - PKSF)"].sum())
+            return f"প্রোডাক্টভিত্তিক পার্থক্যে Bank বনাম PKSF Overdue Diff ৳ {diff:,.0f}।"
+    return "ডেটা সফলভাবে লোড হয়েছে।"
+
+
+@st.cache_data(show_spinner=False)
+def _call_gemini_summary(topic: str, payload_json: str, model_name: str, api_key: str) -> str:
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        f"তুমি একজন মাইক্রোক্রেডিট রিজিওনাল অ্যানালিস্ট। নিচের '{topic}' টেবিলের সংক্ষিপ্ত, "
+        f"বাস্তবসম্মত বাংলা AI Summary দাও (সর্বোচ্চ ৩টি বুলেট বা ২ বাক্য, সংখ্যাসহ, কোনো অযথা ভূমিকা নয়):\n{payload_json}"
+    )
+    resp = client.models.generate_content(model=model_name, contents=prompt)
+    return (resp.text or "").strip()
+
+
+def render_topic_ai_summary(topic: str, df: pd.DataFrame, enable_ai: bool, model_name: str, key_prefix: str):
+    if df is None or df.empty:
+        return
+    fallback_txt = _rule_based_summary(topic, df)
+    api_key = get_gemini_api_key()
+    summary_txt = fallback_txt
+
+    if enable_ai and api_key and genai is not None:
+        try:
+            compact = df.head(12).to_dict(orient="records")
+            summary_txt = _call_gemini_summary(topic, json.dumps(compact, ensure_ascii=False), model_name, api_key) or fallback_txt
+        except Exception:
+            summary_txt = fallback_txt
+
+    st.markdown(f'<div class="ai-box">🤖 <b>AI Summary ({topic}):</b> {summary_txt}</div>', unsafe_allow_html=True)
+
+
 def render_searched_product_due_card(title: str, comp_df: pd.DataFrame, query: str):
     if not (query or "").strip() or comp_df is None or comp_df.empty:
         return
@@ -951,7 +1154,7 @@ f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী ম
 f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=ALL_UPLOAD_TYPES, key="m2")
 
 st.sidebar.markdown("---")
-st.sidebar.header("🎛️ ফিল্টার ও সার্চ")
+st.sidebar.header("🎛️ ফিল্টার, রিডার ও AI")
 group_filter = st.sidebar.radio(
     "গ্রুপ ফিল্টার (PKSF / Bank):",
     ["সবগুলো (All)", "PKSF", "Bank"],
@@ -969,6 +1172,7 @@ reader_mode = st.sidebar.radio(
     index=0,
     key="reader_mode",
 )
+enable_ai_summary = st.sidebar.checkbox("প্রতিটি বিষয়ের AI Summary চালু রাখুন", value=True, key="enable_ai_summary")
 gemini_model = st.sidebar.selectbox(
     "Gemini মডেল:",
     ["gemini-2.5-flash", "gemini-2.5-pro"],
@@ -1038,6 +1242,8 @@ for tag in ("M1", "M2"):
     st.subheader(f"📌 {title} — {lbl}{grp_badge}  `[{diag.get('engine', '')}: {diag.get('rows_detected', 0)} সারি]`")
     if diag.get("ai_error"):
         st.warning(f"নোট: {diag['ai_error']}")
+    if not diag.get("mapped_ok", True) and diag.get("preview_df") is not None:
+        st.info("POMIS-3 কলাম পুরোপুরি মেলেনি; নিচের Raw File Preview-এ মূল শিট/CSV দেখা যাচ্ছে।")
     if diag.get("image_bytes"):
         st.image(diag["image_bytes"], caption=f"{title} আপলোডকৃত ছবি", use_container_width=True)
 
@@ -1066,6 +1272,7 @@ for tag in ("M1", "M2"):
     )
     if buckets_view is not None and not buckets_view.empty:
         st.dataframe(style_total_row(buckets_view), use_container_width=True, hide_index=True)
+        render_topic_ai_summary(f"{title} — ৪টি বকেয়া খাত", buckets_view, enable_ai_summary, gemini_model, f"{tag}_b")
     else:
         st.info("এই ফিল্টারে কোনো প্রোডাক্ট ডেটা পাওয়া যায়নি।")
 
@@ -1077,6 +1284,7 @@ for tag in ("M1", "M2"):
         )
         if totals_view is not None and not totals_view.empty:
             st.dataframe(style_total_row(totals_view), use_container_width=True, hide_index=True)
+            render_topic_ai_summary(f"{title} — ৩টি মূল স্থিতি", totals_view, enable_ai_summary, gemini_model, f"{tag}_t")
     with c_right:
         st.markdown(
             '<div class="sec-card">৩. Saving Balance Of Overdue Loanee (নিচে Grand Total সহ)</div>',
@@ -1084,10 +1292,11 @@ for tag in ("M1", "M2"):
         )
         if savings_view is not None and not savings_view.empty:
             st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
+            render_topic_ai_summary(f"{title} — Savings 14", savings_view, enable_ai_summary, gemini_model, f"{tag}_s")
 
     with st.expander(f"🧾 {title} — Raw File Preview / Grand Total"):
         if diag.get("preview_df") is not None and not diag["preview_df"].empty:
-            st.dataframe(diag["preview_df"].head(30), use_container_width=True, hide_index=True)
+            st.dataframe(diag["preview_df"].head(40), use_container_width=True, hide_index=True)
         st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
 
     excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
@@ -1124,6 +1333,7 @@ if "M1" in data_store and "M2" in data_store:
             use_container_width=True,
             hide_index=True,
         )
+        render_topic_ai_summary("MoM তুলনা", mom_3, enable_ai_summary, gemini_model, "mom")
         excel_sheets["MoM_3_Totals"] = mom_3
 
 if data_store:
@@ -1133,6 +1343,7 @@ if data_store:
     if active_bundle["grp_sum"] is not None and not active_bundle["grp_sum"].empty:
         grp_view = append_grand_total_row(active_bundle["grp_sum"], "📌 Grand Total (PKSF + Bank)")
         st.dataframe(style_total_row(grp_view), use_container_width=True, hide_index=True)
+        render_topic_ai_summary("PKSF বনাম Bank সারসংক্ষেপ", grp_view, enable_ai_summary, gemini_model, "grp")
         excel_sheets["PKSF_vs_Bank_Summary"] = grp_view
     if active_bundle["prod_cmp"] is not None and not active_bundle["prod_cmp"].empty:
         prod_view = append_grand_total_row(active_bundle["prod_cmp"], "📌 Grand Total (All Products)")
@@ -1143,6 +1354,7 @@ if data_store:
             use_container_width=True,
             hide_index=True,
         )
+        render_topic_ai_summary("PKSF বনাম Bank প্রোডাক্ট তুলনা", prod_view, enable_ai_summary, gemini_model, "prod")
         excel_sheets["PKSF_vs_Bank_Product"] = prod_view
 
 if excel_sheets:
