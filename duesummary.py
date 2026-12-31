@@ -8,7 +8,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from sklearn.ensemble import IsolationForest
 
 st.set_page_config(
-    page_title="SDI Khulsi - MoM Dashboard (Cols 1-14)",
+    page_title="SDI Khulsi - POMIS-3 MoM (Cols 1-14)",
     page_icon="📊",
     layout="wide",
 )
@@ -24,16 +24,15 @@ st.markdown(
 )
 
 st.markdown(
-    '<div class="main-title">📊 SDI Khulsi - Month-over-Month Dashboard (কলাম ১–১৪)</div>',
+    '<div class="main-title">📊 SDI Khulsi - POMIS-3 MoM Dashboard (কলাম ১–১৪)</div>',
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">মাস ১ বনাম মাস ২ প্রোডাক্টভিত্তিক তুলনা, Grand Total অডিট, AI ঝুঁকি ফ্ল্যাগ ও মাল্টি-শিট Excel এক্সপোর্ট।</div>',
+    '<div class="sub-title">Coordinate-anchored PDF পার্সিং, কলাম ১–১৪ অডিট, মাস ১ বনাম মাস ২ প্রোডাক্টভিত্তিক তুলনা ও Excel এক্সপোর্ট।</div>',
     unsafe_allow_html=True,
 )
 
-COLS_1_TO_14 = [
-    "1. Component",
+COL_2_TO_14 = [
     "2. Standard Loan",
     "3. Watchful Loan Outstanding",
     "4. Overdue (1-30 Days)",
@@ -48,7 +47,6 @@ COLS_1_TO_14 = [
     "13. Column-13 Metric",
     "14. Saving Balance of Overdue Loanee",
 ]
-NUM_COLS = COLS_1_TO_14[1:]
 
 RISK_BAD_IF_HIGH = {
     "3. Watchful Loan Outstanding",
@@ -63,82 +61,151 @@ RISK_BAD_IF_HIGH = {
     "13. Column-13 Metric",
 }
 
-
-def tokenize_numbers(cell_text):
-    if not cell_text:
-        return []
-    cleaned = str(cell_text).replace(",", "").strip()
-    if cleaned.lower() in ("", "-", "none", "nan"):
-        return []
-    return [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", cleaned)]
+NUM_TOKEN_RE = re.compile(r"^-?\d[\d,]*(?:\.\d+)?$")
 
 
-def is_summary_label(text):
-    t = re.sub(r"\s+", " ", str(text or "").strip().lower())
-    return t in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"} or "grand total" in t or "sub total" in t
+def parse_num_token(tok: str) -> float:
+    cleaned = tok.replace(",", "").strip()
+    if cleaned in ("", "-", "o", "O"):
+        return 0.0
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
 
 
-def parse_pdf_cols_1_to_14(uploaded_file):
-    rows, summary_rows = [], []
+def is_summary_label(name: str) -> bool:
+    low = re.sub(r"\s+", " ", (name or "").strip().lower())
+    return low in {"total", "sub total", "subtotal", "grand total", "pksf", "bank"} or "total" in low
+
+
+def _valid_anchors(centers):
+    if len(centers) != 13:
+        return False
+    return all(centers[i + 1] - centers[i] >= 12.0 for i in range(12))
+
+
+def parse_pomis3_coord(uploaded_file):
+    rows = []
+    summary_rows = []
     report_month = "Unknown Month"
     pdf_grand_total = None
+    anchors = None
 
     with pdfplumber.open(uploaded_file) as pdf:
         for page in pdf.pages:
-            text = page.extract_text() or ""
-            mm = re.search(r"Reporting Month\s*:\s*([A-Za-z0-9,\s]+)", text)
+            page_text = page.extract_text() or ""
+            mm = re.search(r"Reporting Month\s*:\s*([A-Za-z0-9,\s]+)", page_text)
             if mm:
                 report_month = mm.group(1).split("\n")[0].strip()
 
-            if ("02. statement on staff" in text.lower() or "03. statement on working area" in text.lower()) and not rows:
+            if ("02. statement on staff" in page_text.lower() or "03. statement on working area" in page_text.lower()) and rows:
                 break
 
-            for tbl in page.extract_tables() or []:
-                for raw_row in tbl:
-                    if not raw_row:
-                        continue
-                    cells = [re.sub(r"\s+", " ", str(c or "").replace("\n", " ")).strip() for c in raw_row]
-                    joined = " ".join(cells).lower()
+            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+            if not words:
+                continue
 
-                    if "02. statement on staff" in joined or "03. statement on working area" in joined:
-                        return (None if not rows else pd.DataFrame(rows)), report_month, pdf_grand_total, pd.DataFrame(summary_rows)
-                    if joined.strip() in ("pksf", "bank"):
-                        continue
-                    if any(k in joined for k in ["standard loan", "watchful", "substandard", "doubtful", "bad loan", "signature", "2+4+6+8+9"]):
-                        continue
+            lines = []
+            for w in sorted(words, key=lambda x: (round(x["top"], 1), x["x0"])):
+                if not lines or abs(w["top"] - lines[-1][-1]["top"]) > 3.5:
+                    lines.append([w])
+                else:
+                    lines[-1].append(w)
 
-                    non_empty = [c for c in cells if c != ""]
-                    if not non_empty or non_empty[0] in {str(i) for i in range(1, 16)}:
-                        continue
+            # পেজ থেকে সবচেয়ে নির্ভরযোগ্য ১৩-কলাম অ্যাঙ্কর বের করা
+            for line in lines:
+                line_sorted = sorted(line, key=lambda x: x["x0"])
+                txt_low = " ".join(w["text"] for w in line_sorted).lower()
+                if "grand total" in txt_low or txt_low.strip().startswith("total "):
+                    num_words = [w for w in line_sorted if NUM_TOKEN_RE.match(w["text"].strip())]
+                    centers = [(w["x0"] + w["x1"]) / 2.0 for w in num_words]
+                    if _valid_anchors(centers):
+                        anchors = centers
+                        if "grand total" in txt_low:
+                            break
 
-                    comp_name = non_empty[0]
-                    vals = []
-                    for c in non_empty[1:]:
-                        vals.extend(tokenize_numbers(c))
-                    if len(vals) < 6:
-                        continue
+            for line in lines:
+                line_sorted = sorted(line, key=lambda x: x["x0"])
+                line_txt = " ".join(w["text"] for w in line_sorted).strip()
+                low = line_txt.lower()
 
-                    vals_2_to_14 = vals[:13] if len(vals) >= 13 else vals + [0.0] * (13 - len(vals))
-                    rec = {"1. Component": comp_name, "Parsed_Count": len(vals)}
-                    for col, val in zip(NUM_COLS, vals_2_to_14):
-                        rec[col] = val
+                if any(
+                    k in low
+                    for k in [
+                        "society for development",
+                        "pomis-3",
+                        "branch name",
+                        "reporting month",
+                        "print date",
+                        "loan overdue classification",
+                        "standard loan",
+                        "watchful",
+                        "substandard",
+                        "doubtful",
+                        "bad loan",
+                        "signature",
+                        "02. statement",
+                        "03. statement",
+                        "2+4+6+8+9",
+                        "3+5+7+9",
+                        "4+6+8+9",
+                    ]
+                ):
+                    continue
 
-                    if comp_name.lower() == "grand total":
-                        pdf_grand_total = rec
-                        summary_rows.append(rec)
-                    elif is_summary_label(comp_name):
-                        summary_rows.append(rec)
-                    else:
-                        rows.append(rec)
+                num_words = [w for w in line_sorted if NUM_TOKEN_RE.match(w["text"].strip())]
+                if len(num_words) < 6:
+                    continue
+
+                first_num_x0 = num_words[0]["x0"]
+                comp_words = [w["text"] for w in line_sorted if w["x1"] <= first_num_x0 + 2.0]
+                comp_name = re.sub(r"\s+", " ", " ".join(comp_words)).strip()
+
+                if not comp_name or comp_name.lower() in {"pksf", "bank"}:
+                    continue
+                if re.fullmatch(r"[\d\s]+", comp_name):
+                    continue
+
+                rec = {
+                    "1. Component": comp_name,
+                    "Detected_Nums": len(num_words),
+                    "Anchor_Used": bool(anchors),
+                }
+                for col in COL_2_TO_14:
+                    rec[col] = 0.0
+
+                if anchors and len(num_words) <= 15:
+                    for w in num_words:
+                        cx = (w["x0"] + w["x1"]) / 2.0
+                        idx = int(np.argmin([abs(cx - a) for a in anchors]))
+                        idx = max(0, min(idx, len(COL_2_TO_14) - 1))
+                        val = parse_num_token(w["text"])
+                        # একই কলামে দুটি টোকেন পড়লে বড়/সঠিক মান রাখা
+                        if val != 0.0 or rec[COL_2_TO_14[idx]] == 0.0:
+                            rec[COL_2_TO_14[idx]] = val
+                else:
+                    for i, col in enumerate(COL_2_TO_14[: len(num_words)]):
+                        rec[col] = parse_num_token(num_words[i]["text"])
+
+                if comp_name.lower() == "grand total":
+                    pdf_grand_total = rec
+                    summary_rows.append(rec)
+                elif is_summary_label(comp_name):
+                    summary_rows.append(rec)
+                else:
+                    rows.append(rec)
 
     df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.drop_duplicates(subset=["1. Component"], keep="first").reset_index(drop=True)
     return (None if df.empty else df), report_month, pdf_grand_total, pd.DataFrame(summary_rows)
 
 
 def load_any_file(uploaded_file):
     name = uploaded_file.name.lower()
     if name.endswith(".pdf"):
-        df, r_month, g_tot, sum_df = parse_pdf_cols_1_to_14(uploaded_file)
+        df, r_month, g_tot, sum_df = parse_pomis3_coord(uploaded_file)
         return df, r_month, f"{uploaded_file.name} ({r_month})", g_tot, sum_df
     if name.endswith((".xlsx", ".xls")):
         return pd.read_excel(uploaded_file), "Excel", uploaded_file.name, None, pd.DataFrame()
@@ -163,7 +230,8 @@ def add_ratios_and_ai(df):
         ).round(2)
 
     feats = [
-        c for c in [
+        c
+        for c in [
             "4. Overdue (1-30 Days)",
             "6. Substandard Overdue (31-180 Days)",
             "7. Doubtful Overdue (181-365 Days)",
@@ -178,7 +246,6 @@ def add_ratios_and_ai(df):
         preds = IsolationForest(contamination=0.2, random_state=42).fit_predict(out[feats].fillna(0))
         out["AI_Risk_Flag"] = ["⚠️ উচ্চ ঝুঁকি" if p == -1 else "✅ স্বাভাবিক" for p in preds]
     else:
-        out["AI_Status"] = "ℹ️ পর্যাপ্ত ডেটা নেই"
         out["AI_Risk_Flag"] = "ℹ️ পর্যাপ্ত ডেটা নেই"
     return out
 
@@ -244,7 +311,7 @@ mom_filter = st.sidebar.selectbox(
 
 def apply_filters(df_ai):
     out = df_ai.copy()
-    if comp_search.strip() and "1. Component" in out.columns:
+    if comp_search.strip():
         out = out[out["1. Component"].astype(str).str.contains(comp_search.strip(), case=False, na=False)]
     if only_active and "9. Total Outstanding" in out.columns:
         out = out[out["9. Total Outstanding"] > 0]
@@ -256,20 +323,19 @@ def apply_filters(df_ai):
 
 
 def render_month_section(df_raw, label, title, pdf_grand_total, sum_df):
-    comp_only = df_raw[~df_raw["1. Component"].apply(is_summary_label)].drop_duplicates(subset=["1. Component"], keep="first").copy()
-    view_ai = apply_filters(add_ratios_and_ai(comp_only))
-
+    view_ai = apply_filters(add_ratios_and_ai(df_raw))
     st.subheader(f"📌 {title} (কলাম ১–১৪) — {label}")
-    tot_out = comp_only["9. Total Outstanding"].sum()
-    tot_ovd = comp_only["10. Total Overdue"].sum()
+
+    tot_out = df_raw["9. Total Outstanding"].sum()
+    tot_ovd = df_raw["10. Total Overdue"].sum()
     ovd_pct = (tot_ovd / tot_out * 100.0) if tot_out > 0 else 0.0
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Total Outstanding (9)", f"৳ {tot_out:,.0f}")
     k2.metric("Total Overdue (10)", f"৳ {tot_ovd:,.0f}", f"{ovd_pct:.2f}% of Out.")
-    k3.metric("Bad Loan 365+ (8)", f"৳ {comp_only['8. Bad Loan (365+)'].sum():,.0f}")
-    k4.metric("Col-13 Metric", f"৳ {comp_only['13. Column-13 Metric'].sum():,.0f}")
-    k5.metric("Overdue Savings (14)", f"৳ {comp_only['14. Saving Balance of Overdue Loanee'].sum():,.0f}")
+    k3.metric("Bad Loan 365+ (8)", f"৳ {df_raw['8. Bad Loan (365+)'].sum():,.0f}")
+    k4.metric("Col-13 Metric", f"৳ {df_raw['13. Column-13 Metric'].sum():,.0f}")
+    k5.metric("Overdue Savings (14)", f"৳ {df_raw['14. Saving Balance of Overdue Loanee'].sum():,.0f}")
 
     if pdf_grand_total:
         pdf_out = pdf_grand_total.get("9. Total Outstanding", 0.0)
@@ -279,7 +345,7 @@ def render_month_section(df_raw, label, title, pdf_grand_total, sum_df):
             st.warning(f"⚠️ Grand Total অমিল: হিসাবকৃত ৳ {tot_out:,.0f} বনাম PDF ৳ {pdf_out:,.0f}")
 
     total_row = {"1. Component": f"📌 {title} Total"}
-    for c in NUM_COLS:
+    for c in COL_2_TO_14:
         if c in view_ai.columns:
             total_row[c] = view_ai[c].sum()
     if total_row.get("9. Total Outstanding", 0) > 0:
@@ -288,6 +354,10 @@ def render_month_section(df_raw, label, title, pdf_grand_total, sum_df):
 
     tbl = pd.concat([view_ai, pd.DataFrame([total_row])], ignore_index=True)
     st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+    with st.expander(f"🔍 {title} — পার্সিং অডিট (Detected_Nums & Anchor_Used)"):
+        audit_cols = [c for c in ["1. Component", "Detected_Nums", "Anchor_Used", "9. Total Outstanding", "10. Total Overdue", "14. Saving Balance of Overdue Loanee"] if c in df_raw.columns]
+        st.dataframe(df_raw[audit_cols], use_container_width=True, hide_index=True)
 
     if isinstance(sum_df, pd.DataFrame) and not sum_df.empty:
         with st.expander(f"🧾 {title} — Total / Grand Total রেফারেন্স"):
@@ -316,10 +386,9 @@ if m1_ai is not None and m2_ai is not None:
     if m1_month != "Unknown Month" and m1_month == m2_month and m1_month not in ("Excel", "CSV"):
         st.warning(f"⚠️ সতর্কবার্তা: মাস ১ ও মাস ২ উভয়ের রিপোর্টিং মাস একই (**{m1_month}**)।")
 
-    avail_num = [c for c in NUM_COLS if c in m1_ai.columns and c in m2_ai.columns]
     merged = pd.merge(
-        m1_ai[["1. Component"] + avail_num],
-        m2_ai[["1. Component"] + avail_num],
+        m1_ai[["1. Component"] + COL_2_TO_14],
+        m2_ai[["1. Component"] + COL_2_TO_14],
         on="1. Component",
         suffixes=("_M1", "_M2"),
         how="outer",
@@ -327,20 +396,20 @@ if m1_ai is not None and m2_ai is not None:
 
     mom_df = pd.DataFrame({"1. Component": merged["1. Component"]})
     pos_cols, risk_cols = [], []
-    for c in avail_num:
+    for c in COL_2_TO_14:
         dcol = f"{c} (Diff)"
         mom_df[dcol] = merged[f"{c}_M2"] - merged[f"{c}_M1"]
         (risk_cols if c in RISK_BAD_IF_HIGH else pos_cols).append(dcol)
 
-    if mom_filter == "শুধু Overdue বেড়েছে" and "10. Total Overdue (Diff)" in mom_df.columns:
+    if mom_filter == "শুধু Overdue বেড়েছে":
         mom_df = mom_df[mom_df["10. Total Overdue (Diff)"] > 0]
-    elif mom_filter == "শুধু Overdue কমেছে" and "10. Total Overdue (Diff)" in mom_df.columns:
+    elif mom_filter == "শুধু Overdue কমেছে":
         mom_df = mom_df[mom_df["10. Total Overdue (Diff)"] < 0]
-    elif mom_filter == "শুধু Bad Loan (365+) বেড়েছে" and "8. Bad Loan (365+) (Diff)" in mom_df.columns:
+    elif mom_filter == "শুধু Bad Loan (365+) বেড়েছে":
         mom_df = mom_df[mom_df["8. Bad Loan (365+) (Diff)"] > 0]
 
     tot_mom = {"1. Component": "📌 MoM Net Total"}
-    for c in avail_num:
+    for c in COL_2_TO_14:
         tot_mom[f"{c} (Diff)"] = mom_df[f"{c} (Diff)"].sum()
     mom_tbl = pd.concat([mom_df, pd.DataFrame([tot_mom])], ignore_index=True)
 
@@ -354,9 +423,9 @@ if m1_ai is not None and m2_ai is not None:
 if m1_tbl is not None or m2_tbl is not None:
     st.markdown("---")
     st.download_button(
-        label="📥 সম্পূর্ণ MoM (Cols 1–14) Excel ডাউনলোড (.xlsx)",
+        label="📥 সম্পূর্ণ POMIS-3 MoM (Cols 1–14) Excel ডাউনলোড (.xlsx)",
         data=build_excel(m1_tbl, m2_tbl, mom_tbl),
-        file_name="POMIS_MoM_Cols_1_to_14.xlsx",
+        file_name="POMIS3_MoM_Cols_1_to_14.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 elif f1 is None and f2 is None:
