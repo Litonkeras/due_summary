@@ -16,7 +16,7 @@ except Exception:
     types = None
 
 st.set_page_config(
-    page_title="SDI Khulsi - POMIS-3 Segmented Overdue Dashboard",
+    page_title="SDI Khulsi - POMIS-3 Universal Overdue Dashboard",
     page_icon="📊",
     layout="wide",
 )
@@ -50,11 +50,11 @@ st.markdown(
 )
 
 st.markdown(
-    '<div class="main-title">📊 SDI Khulsi - POMIS-3 Segmented Overdue Dashboard</div>',
+    '<div class="main-title">📊 SDI Khulsi - POMIS-3 Universal Overdue Dashboard</div>',
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">প্রোডাক্টভিত্তিক POMIS-3 বিশ্লেষণ, PKSF/Bank ফিল্টার, স্মার্ট সার্চ, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
+    '<div class="sub-title">PDF, Excel (XLSX/XLS/ODS), CSV/TSV, JSON ও Image আপলোড সাপোর্ট, PKSF/Bank ফিল্টার, ০-সংরক্ষণ ও নিচে Grand Total।</div>',
     unsafe_allow_html=True,
 )
 
@@ -92,6 +92,20 @@ EXCEL_COL_KEYWORDS = {
     13: ("overdue", "loan", "outstanding"),
     14: ("saving", "overdue"),
 }
+
+ALL_UPLOAD_TYPES = [
+    "pdf",
+    "xlsx",
+    "xls",
+    "ods",
+    "csv",
+    "tsv",
+    "json",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+]
 
 
 def get_gemini_api_key() -> str:
@@ -329,20 +343,16 @@ def extract_pomis3_pdf(pdf_bytes: bytes):
         for col in NUM_COLS_2_TO_14:
             grand_total_row[col] = parse_num_token(grand_total_row.get(col, 0.0))
 
-    diag = {
-        "engine": "pdfplumber Anchor",
-        "rows_detected": len(comp_df),
-        "anchors": 0 if not anchors else len(anchors),
-    }
+    diag = {"engine": "pdfplumber Anchor", "rows_detected": len(comp_df)}
     return grand_total_row, comp_df, report_month, diag
 
 
-def extract_with_gemini_vision(pdf_bytes: bytes, api_key: str, model_name: str = "gemini-2.5-flash"):
+def extract_with_gemini_media(file_bytes: bytes, mime_type: str, api_key: str, model_name: str):
     if not api_key or genai is None or types is None:
         return None, None, "Unknown Month"
     client = genai.Client(api_key=api_key)
     prompt = """
-Extract EVERY product/component row under PKSF and Bank sections from this POMIS-3 PDF, plus Grand Total.
+Extract EVERY product/component row under PKSF and Bank sections from this POMIS-3 report, plus Grand Total.
 Return STRICT JSON only:
 {
   "reporting_month": "string",
@@ -355,7 +365,7 @@ Keep 0.0 for empty/dash cells. Do not shift columns.
 """
     resp = client.models.generate_content(
         model=model_name,
-        contents=[types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), prompt],
+        contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
     )
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip(), flags=re.MULTILINE).strip()
     data = json.loads(raw)
@@ -399,29 +409,21 @@ def match_excel_col(columns, col_num: int, col_name: str):
     return None
 
 
-def load_month_data(uploaded_file, reader_mode: str, gemini_model: str):
-    name = uploaded_file.name.lower()
-    if name.endswith(".pdf"):
-        pdf_bytes = uploaded_file.getvalue()
-        gt, comp_df, r_month, diag = extract_pomis3_pdf(pdf_bytes)
-        api_key = get_gemini_api_key()
-        if reader_mode == "AI Vision (Gemini)" and api_key:
-            try:
-                ai_gt, ai_df, ai_month = extract_with_gemini_vision(pdf_bytes, api_key, gemini_model)
-                if ai_df is not None and not ai_df.empty:
-                    gt, comp_df, r_month = ai_gt, ai_df, ai_month
-                    diag["engine"] = f"Gemini Vision ({gemini_model})"
-                    diag["rows_detected"] = len(comp_df)
-            except Exception as e:
-                diag["ai_error"] = str(e)
-        return gt, comp_df, f"{uploaded_file.name} ({r_month})", diag
+def _tabular_to_pomis3(df: pd.DataFrame):
+    if df is None or df.empty:
+        empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+        return {"1. Component": "Grand Total"}, empty_df
 
-    df = pd.read_excel(uploaded_file) if name.endswith((".xlsx", ".xls")) else pd.read_csv(uploaded_file)
-    gt_mask = df.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
-    gt_row = df[gt_mask].iloc[-1] if gt_mask.any() else None
+    work = df.dropna(how="all").copy()
+    if work.empty:
+        empty_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+        return {"1. Component": "Grand Total"}, empty_df
+
+    gt_mask = work.apply(lambda r: r.astype(str).str.contains("grand total", case=False, na=False).any(), axis=1)
+    gt_row = work[gt_mask].iloc[-1] if gt_mask.any() else None
     gt = {"1. Component": "Grand Total"}
 
-    comp_df = df[~gt_mask].copy() if gt_mask.any() else df.copy()
+    comp_df = work[~gt_mask].copy() if gt_mask.any() else work.copy()
     first_col = comp_df.columns[0]
     if first_col != "1. Component":
         comp_df = comp_df.rename(columns={first_col: "1. Component"})
@@ -445,7 +447,86 @@ def load_month_data(uploaded_file, reader_mode: str, gemini_model: str):
         gt[col] = parse_num_token(gt_row[matched]) if (gt_row is not None and matched is not None and matched in gt_row.index) else (float(comp_df[col].sum()) if not comp_df.empty else 0.0)
 
     comp_df = normalize_numeric_df(comp_df)
-    return gt, comp_df, uploaded_file.name, {"engine": "Excel/CSV", "rows_detected": len(comp_df)}
+    return gt, comp_df
+
+
+def load_universal_file(uploaded_file, reader_mode: str, gemini_model: str):
+    name = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.getvalue()
+    api_key = get_gemini_api_key()
+    diag = {"engine": name.split(".")[-1].upper(), "rows_detected": 0, "preview_df": None, "image_bytes": None}
+
+    if name.endswith(".pdf"):
+        gt, comp_df, r_month, p_diag = extract_pomis3_pdf(raw_bytes)
+        diag.update(p_diag)
+        if reader_mode == "AI Vision (Gemini)" and api_key:
+            try:
+                ai_gt, ai_df, ai_month = extract_with_gemini_media(raw_bytes, "application/pdf", api_key, gemini_model)
+                if ai_df is not None and not ai_df.empty:
+                    gt, comp_df, r_month = ai_gt, ai_df, ai_month
+                    diag["engine"] = f"Gemini Vision ({gemini_model})"
+                    diag["rows_detected"] = len(comp_df)
+            except Exception as e:
+                diag["ai_error"] = str(e)
+        return gt, comp_df, f"{uploaded_file.name} ({r_month})", diag
+
+    if name.endswith((".xlsx", ".xls", ".ods")):
+        engine = "odf" if name.endswith(".ods") else None
+        sheets = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=None, engine=engine)
+        sheet_names = list(sheets.keys())
+        chosen_sheet = st.sidebar.selectbox(
+            f"শিট বেছে নিন ({uploaded_file.name}):",
+            sheet_names,
+            key=f"sheet_{uploaded_file.name}",
+        )
+        df = sheets[chosen_sheet]
+        diag["preview_df"] = df
+        gt, comp_df = _tabular_to_pomis3(df)
+        diag["engine"] = f"{name.split('.')[-1].upper()} ({chosen_sheet})"
+        diag["rows_detected"] = len(comp_df)
+        return gt, comp_df, f"{uploaded_file.name} [{chosen_sheet}]", diag
+
+    if name.endswith((".csv", ".tsv")):
+        sep = "\t" if name.endswith(".tsv") else None
+        df = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, engine="python")
+        diag["preview_df"] = df
+        gt, comp_df = _tabular_to_pomis3(df)
+        diag["engine"] = "TSV" if name.endswith(".tsv") else "CSV"
+        diag["rows_detected"] = len(comp_df)
+        return gt, comp_df, uploaded_file.name, diag
+
+    if name.endswith(".json"):
+        payload = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+        if isinstance(payload, dict) and "rows" in payload:
+            df = pd.DataFrame(payload["rows"])
+        elif isinstance(payload, list):
+            df = pd.DataFrame(payload)
+        else:
+            df = pd.json_normalize(payload)
+        diag["preview_df"] = df
+        gt, comp_df = _tabular_to_pomis3(df)
+        diag["engine"] = "JSON"
+        diag["rows_detected"] = len(comp_df)
+        return gt, comp_df, uploaded_file.name, diag
+
+    # Image files (PNG, JPG, JPEG, WEBP)
+    mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
+    ext = name.split(".")[-1]
+    diag["image_bytes"] = raw_bytes
+    diag["engine"] = f"Image ({ext.upper()})"
+    gt = {"1. Component": "Grand Total"}
+    comp_df = pd.DataFrame(columns=["Group", "1. Component"] + NUM_COLS_2_TO_14)
+    r_month = uploaded_file.name
+    if api_key:
+        try:
+            ai_gt, ai_df, ai_month = extract_with_gemini_media(raw_bytes, mime_map.get(ext, "image/png"), api_key, gemini_model)
+            if ai_df is not None and not ai_df.empty:
+                gt, comp_df, r_month = ai_gt, ai_df, ai_month
+                diag["engine"] = f"Gemini Vision Image ({gemini_model})"
+                diag["rows_detected"] = len(comp_df)
+        except Exception as e:
+            diag["ai_error"] = str(e)
+    return gt, comp_df, r_month, diag
 
 
 def _ensure_comp_cols(comp_df: pd.DataFrame) -> pd.DataFrame:
@@ -625,21 +706,21 @@ def build_excel(sheets: dict):
     return out.getvalue()
 
 
-st.sidebar.header("📂 ২ মাসের ফাইল আপলোড (MoM)")
-f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী মাস)", type=["pdf", "xlsx", "csv"], key="m1")
-f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=["pdf", "xlsx", "csv"], key="m2")
+st.sidebar.header("📂 ২ মাসের ফাইল আপলোড (সব ফরম্যাট)")
+f1 = st.sidebar.file_uploader("মাস ১ (পূর্ববর্তী মাস)", type=ALL_UPLOAD_TYPES, key="m1")
+f2 = st.sidebar.file_uploader("মাস ২ (বর্তমান মাস)", type=ALL_UPLOAD_TYPES, key="m2")
 
 st.sidebar.markdown("---")
 st.sidebar.header("🎛️ ফিল্টার ও সার্চ")
 group_filter = st.sidebar.radio("গ্রুপ ফিল্টার (PKSF / Bank):", ["সবগুলো (All)", "PKSF", "Bank"], horizontal=True, key="group_filter")
 prod_search = st.sidebar.text_input("প্রোডাক্ট খুঁজুন:", placeholder="যেমন: JAGORON, AGROSOR, AG-SL", key="prod_search")
-reader_mode = st.sidebar.radio("PDF রিডিং মোড:", ["Fast Anchor (pdfplumber)", "AI Vision (Gemini)"], index=0, key="reader_mode")
+reader_mode = st.sidebar.radio("PDF/Image রিডার:", ["Fast Anchor (pdfplumber)", "AI Vision (Gemini)"], index=0, key="reader_mode")
 gemini_model = st.sidebar.selectbox("Gemini মডেল:", ["gemini-2.5-flash", "gemini-2.5-pro"], index=0, key="gemini_model")
 
 raw_store = {}
 for tag, title, up in [("M1", "মাস ১", f1), ("M2", "মাস ২", f2)]:
     if up is not None:
-        gt, comp_raw, lbl, diag = load_month_data(up, reader_mode, gemini_model)
+        gt, comp_raw, lbl, diag = load_universal_file(up, reader_mode, gemini_model)
         raw_store[tag] = {"title": title, "gt": gt, "comp_raw": comp_raw, "lbl": lbl, "diag": diag}
 
 all_products = set()
@@ -680,9 +761,11 @@ for tag in ("M1", "M2"):
     if tag == "M2":
         st.markdown("---")
     grp_badge = "" if group_filter == "সবগুলো (All)" else f" | গ্রুপ: {group_filter}"
-    st.subheader(f"📌 {title} — {lbl}{grp_badge}  `[{diag.get('engine', '')}: {diag.get('rows_detected', 0)} প্রোডাক্ট]`")
+    st.subheader(f"📌 {title} — {lbl}{grp_badge}  `[{diag.get('engine', '')}: {diag.get('rows_detected', 0)} সারি]`")
     if diag.get("ai_error"):
-        st.warning(f"AI Vision নোট: {diag['ai_error']}")
+        st.warning(f"AI নোট: {diag['ai_error']}")
+    if diag.get("image_bytes"):
+        st.image(diag["image_bytes"], caption=f"{title} আপলোডকৃত ছবি", use_container_width=True)
 
     if group_filter == "সবগুলো (All)":
         k_out = parse_num_token(gt.get("11. Total Outstanding", 0))
@@ -719,7 +802,9 @@ for tag in ("M1", "M2"):
         if savings_view is not None and not savings_view.empty:
             st.dataframe(style_total_row(savings_view), use_container_width=True, hide_index=True)
 
-    with st.expander(f"🧾 {title} — Grand Total (কলাম ১–১৪)"):
+    with st.expander(f"🧾 {title} — Raw File Preview / Grand Total"):
+        if diag.get("preview_df") is not None and not diag["preview_df"].empty:
+            st.dataframe(diag["preview_df"].head(30), use_container_width=True, hide_index=True)
         st.dataframe(pd.DataFrame([gt]).style.format(precision=2), use_container_width=True, hide_index=True)
 
     excel_sheets[f"{tag}_Grand_Total"] = pd.DataFrame([gt])
@@ -763,10 +848,10 @@ if data_store:
 if excel_sheets:
     st.markdown("---")
     st.download_button(
-        label="📥 Segmented POMIS-3 Excel ডাউনলোড (.xlsx)",
+        label="📥 Universal POMIS-3 Excel ডাউনলোড (.xlsx)",
         data=build_excel(excel_sheets),
-        file_name="POMIS3_Productwise_Dashboard.xlsx",
+        file_name="POMIS3_Universal_Dashboard.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
-    st.info("বাম পাশের সাইডবার থেকে মাস ১ এবং/অথবা মাস ২-এর POMIS-3 ফাইল আপলোড করুন।")
+    st.info("বাম পাশের সাইডবার থেকে মাস ১ এবং/অথবা মাস ২-এর যেকোনো ফাইল আপলোড করুন।")
